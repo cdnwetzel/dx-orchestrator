@@ -7,6 +7,14 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Terminal ledger row on every `dx run` outcome (D-29).** Failed runs
+  (including failures that left changes behind) and exit-0 runs that changed
+  nothing, committed nothing, or left an untagged candidate now append an
+  `INCOMPLETE` row carrying the pxx exit code, elapsed seconds, `diff_lines`,
+  and reason — instead of leaving the task sitting on `ADMITTED` forever.
+
 ### Added
 
 - **Journey-based GUI verification (`dx verify-gui --journey`, `dx merge --journey`).**
