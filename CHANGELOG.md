@@ -7,7 +7,14 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-_Nothing yet._
+### Added
+
+- **`JOURNEY_DEFAULT_BOUNDARY` policy text for `dx.gui_verification.v2`.**
+  States what a passing journey bundle proves (mechanical pre/postconditions on
+  one build in one environment) and what it does not (untested paths, human
+  approval, code review, VLM authority under RL-007, silent resubmission after
+  a lost mutating response, or tamper evidence without the ledger `EVIDENCE`
+  row and RL-003 signature). Policy text only; no runner behavior changes.
 
 ## [0.26.0] — 2026-10-19
 

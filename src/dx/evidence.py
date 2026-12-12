@@ -105,6 +105,37 @@ GUI_DEFAULT_BOUNDARY: tuple[str, ...] = (
 )
 
 
+JOURNEY_SCHEMA = "dx.gui_verification.v2"
+
+#: Policy text for the journey-verification family (RL-007). Same standing as
+#: DEFAULT_BOUNDARY — a `compliance-privacy` judgement Anchored to a named human.
+JOURNEY_DEFAULT_BOUNDARY: tuple[str, ...] = (
+    "This bundle records that a versioned journey ran against one build in one "
+    "environment and that its mechanical postconditions held at the recorded "
+    "steps. It does not prove the absence of untested paths.",
+    "A passing result means every mechanical precondition and postcondition held. "
+    "It is not a proof that the GUI is correct, not a human approval, and not a "
+    "code review.",
+    "VLM checkpoints are advisory evidence under RL-007: they never decide "
+    "whether the journey passed, and a passing journey admits no merge without "
+    "the ledger `EVIDENCE` row and an RL-003 human signature.",
+    "An `outcome_unknown` result means a mutating response was lost after "
+    "dispatch; side effects may still have occurred. It is never counted as a "
+    "pass or silently resubmitted.",
+    "Text artifacts, state extracts, manifest fields and this README passed "
+    "`dx`'s capture-time credential redaction filter (RL-011), replacing "
+    "credential-shaped strings with `[REDACTED:<label>]` before write. Any "
+    "frame pixel redaction is performed upstream by the capture/observer layer, "
+    "not by `dx`; `SHA256SUMS` binds to the stored artifacts here, not to "
+    "unredacted pixels.",
+    "This receipt is tamper-evident (`SHA256SUMS`), not signed; it proves "
+    "nothing was altered after the write, not who produced it. Tamper evidence "
+    "over time requires binding this bundle's digest in a ledger `EVIDENCE` "
+    "row, and merge approval requires a separate RL-003 human GPG signature "
+    "against the current ledger head.",
+)
+
+
 MERGE_SCHEMA = "dx.merge_gate.v1"
 
 #: Policy text for the merge-gate family. RL-003 is the binding gate; a GUI
