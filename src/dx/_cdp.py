@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import ipaddress
 import json
 import os
 import socket
 import struct
+import time
 import urllib.error
 import urllib.request
 from typing import Any
@@ -21,6 +23,10 @@ from urllib.parse import urlparse
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_MAX_FRAME_BYTES = 16 * 1024 * 1024
+_MAX_HANDSHAKE_BYTES = 64 * 1024
+_MAX_TARGET_LIST_BYTES = 1024 * 1024
+_MAX_EVENT_FRAMES = 1000
 
 
 class CdpError(RuntimeError):
@@ -34,9 +40,20 @@ def _validate_ws_url(url: str) -> tuple[str, int, str]:
     return parsed.hostname, parsed.port, parsed.path
 
 
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
+def _apply_deadline(sock: socket.socket, deadline: float) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise CdpError("CDP operation exceeded its absolute deadline")
+    sock.settimeout(remaining)
+
+
+def _recv_exact(sock: socket.socket, n: int, deadline: float | None = None) -> bytes:
+    if n > _MAX_FRAME_BYTES:
+        raise CdpError(f"websocket frame length {n} exceeds {_MAX_FRAME_BYTES}-byte cap")
     buf = bytearray()
     while len(buf) < n:
+        if deadline is not None:
+            _apply_deadline(sock, deadline)
         chunk = sock.recv(n - len(buf))
         if not chunk:
             raise CdpError("websocket closed mid-frame")
@@ -62,19 +79,21 @@ def encode_frame(payload: bytes, *, opcode: int = 0x1, fin: bool = True, mask: b
     return header + key + masked
 
 
-def decode_frame(sock: socket.socket) -> tuple[int, bool, bytes]:
+def decode_frame(sock: socket.socket, deadline: float | None = None) -> tuple[int, bool, bytes]:
     """Read one frame, returning (opcode, fin, unmasked payload)."""
-    b1, b2 = _recv_exact(sock, 2)
+    b1, b2 = _recv_exact(sock, 2, deadline)
     fin = bool(b1 & 0x80)
     opcode = b1 & 0x0F
     masked = bool(b2 & 0x80)
     length = b2 & 0x7F
     if length == 126:
-        (length,) = struct.unpack("!H", _recv_exact(sock, 2))
+        (length,) = struct.unpack("!H", _recv_exact(sock, 2, deadline))
     elif length == 127:
-        (length,) = struct.unpack("!Q", _recv_exact(sock, 8))
-    key = _recv_exact(sock, 4) if masked else b""
-    payload = _recv_exact(sock, length) if length else b""
+        (length,) = struct.unpack("!Q", _recv_exact(sock, 8, deadline))
+    if length > _MAX_FRAME_BYTES:
+        raise CdpError(f"websocket frame length {length} exceeds {_MAX_FRAME_BYTES}-byte cap")
+    key = _recv_exact(sock, 4, deadline) if masked else b""
+    payload = _recv_exact(sock, length, deadline) if length else b""
     if masked:
         payload = bytes(b ^ key[i % 4] for i, b in enumerate(payload))
     return opcode, fin, payload
@@ -85,40 +104,56 @@ class WebSocket:
 
     def __init__(self, url: str, timeout_s: float) -> None:
         host, port, path = _validate_ws_url(url)
+        deadline = time.monotonic() + timeout_s
+        self._timeout_s = timeout_s
         self._sock = socket.create_connection((host, port), timeout=timeout_s)
-        self._sock.settimeout(timeout_s)
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        request = (
-            f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host}:{port}\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        self._sock.sendall(request.encode("ascii"))
-        response = bytearray()
-        while b"\r\n\r\n" not in response:
-            chunk = self._sock.recv(4096)
-            if not chunk:
-                raise CdpError("CDP endpoint closed during websocket handshake")
-            response.extend(chunk)
-        head = bytes(response).split(b"\r\n\r\n", 1)[0]
-        if not head.startswith(b"HTTP/1.1 101"):
+        try:
+            peername = self._sock.getpeername()
+            if peername and not ipaddress.ip_address(peername[0]).is_loopback:
+                raise CdpError(f"refusing non-loopback CDP peer {peername[0]}")
+            _apply_deadline(self._sock, deadline)
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            request = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            self._sock.sendall(request.encode("ascii"))
+            response = bytearray()
+            while b"\r\n\r\n" not in response:
+                _apply_deadline(self._sock, deadline)
+                chunk = self._sock.recv(4096)
+                if not chunk:
+                    raise CdpError("CDP endpoint closed during websocket handshake")
+                response.extend(chunk)
+                if len(response) > _MAX_HANDSHAKE_BYTES:
+                    raise CdpError("CDP websocket handshake headers exceeded 64 KiB")
+            head = bytes(response).split(b"\r\n\r\n", 1)[0]
+            if not head.startswith(b"HTTP/1.1 101"):
+                lines = head.splitlines()
+                raise CdpError(f"websocket upgrade refused: {lines[0] if lines else ''!r}")
+            accept = base64.b64encode(hashlib.sha1((key + _GUID).encode("ascii")).digest()).decode()
+            if accept.encode("ascii") not in head:
+                raise CdpError("websocket handshake Sec-WebSocket-Accept mismatch")
+        except Exception:
             self._sock.close()
-            raise CdpError(f"websocket upgrade refused: {head.splitlines()[0]!r}")
-        accept = base64.b64encode(hashlib.sha1((key + _GUID).encode("ascii")).digest()).decode()
-        if accept.encode("ascii") not in head:
-            self._sock.close()
-            raise CdpError("websocket handshake Sec-WebSocket-Accept mismatch")
+            raise
 
     def send_text(self, text: str) -> None:
+        if len(text.encode("utf-8")) > _MAX_FRAME_BYTES:
+            raise CdpError("outgoing CDP message exceeds 16 MiB cap")
         self._sock.sendall(encode_frame(text.encode("utf-8")))
 
-    def recv_text(self) -> str:
+    def recv_text(self, timeout_s: float | None = None) -> str:
+        default_timeout = getattr(self, "_timeout_s", 10.0)
+        deadline = time.monotonic() + (default_timeout if timeout_s is None else timeout_s)
         parts: list[bytes] = []
+        total = 0
         while True:
-            opcode, fin, payload = decode_frame(self._sock)
+            opcode, fin, payload = decode_frame(self._sock, deadline)
             if opcode == 0x8:
                 raise CdpError("websocket closed by peer")
             if opcode == 0x9:  # ping -> pong
@@ -127,6 +162,9 @@ class WebSocket:
             if opcode == 0xA:  # pong
                 continue
             if opcode in (0x0, 0x1, 0x2):
+                total += len(payload)
+                if total > _MAX_FRAME_BYTES:
+                    raise CdpError("fragmented CDP message exceeds 16 MiB cap")
                 parts.append(payload)
                 if fin:
                     return b"".join(parts).decode("utf-8")
@@ -144,8 +182,9 @@ class WebSocket:
 class CdpSession:
     """One attached CDP page target."""
 
-    def __init__(self, ws: WebSocket) -> None:
+    def __init__(self, ws: WebSocket, timeout_s: float = 10.0) -> None:
         self._ws = ws
+        self._timeout_s = timeout_s
         self._next_id = 1
 
     @classmethod
@@ -155,26 +194,38 @@ class CdpSession:
         url = f"http://{host}:{port}/json/list"
         try:
             with urllib.request.urlopen(url, timeout=timeout_s) as resp:
-                targets = json.loads(resp.read().decode("utf-8"))
+                raw = resp.read(_MAX_TARGET_LIST_BYTES + 1)
+            if len(raw) > _MAX_TARGET_LIST_BYTES:
+                raise CdpError("CDP target list exceeded 1 MiB cap")
+            targets = json.loads(raw.decode("utf-8"))
         except (OSError, urllib.error.URLError, ValueError) as exc:
             raise CdpError(f"cannot list CDP targets at {url}: {exc}") from exc
-        pages = [t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+        if not isinstance(targets, list):
+            raise CdpError("CDP target list was not a JSON array")
+        pages = [t for t in targets if isinstance(t, dict) and t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
         if not pages:
             raise CdpError(f"no attachable page target at {url}")
-        return cls(WebSocket(str(pages[0]["webSocketDebuggerUrl"]), timeout_s))
+        return cls(WebSocket(str(pages[0]["webSocketDebuggerUrl"]), timeout_s), timeout_s)
 
     def call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         msg_id = self._next_id
         self._next_id += 1
+        deadline = time.monotonic() + self._timeout_s
         self._ws.send_text(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
-        while True:
-            reply = json.loads(self._ws.recv_text())
+        for _ in range(_MAX_EVENT_FRAMES + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CdpError(f"CDP {method} exceeded its absolute deadline")
+            reply = json.loads(self._ws.recv_text(remaining))
+            if not isinstance(reply, dict):
+                continue
             if reply.get("id") != msg_id:
                 continue  # CDP event notification
             if "error" in reply:
                 raise CdpError(f"CDP {method} failed: {reply['error']}")
             result = reply.get("result")
             return result if isinstance(result, dict) else {}
+        raise CdpError(f"CDP {method} exceeded {_MAX_EVENT_FRAMES} event frames without a reply")
 
     def evaluate(self, expression: str) -> Any:
         result = self.call(

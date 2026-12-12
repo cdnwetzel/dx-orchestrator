@@ -102,3 +102,33 @@ class TestWebSocketFraming:
         finally:
             client.close()
             server.close()
+
+
+class TestCdpBounds:
+    def test_oversized_frame_length_is_refused_before_allocation(self):
+        import struct
+
+        a, b = socket.socketpair()
+        try:
+            b.sendall(struct.pack("!BBQ", 0x81, 127, 64 * 1024 * 1024))
+            with pytest.raises(CdpError, match="16 MiB|cap"):
+                decode_frame(a)
+        finally:
+            a.close()
+            b.close()
+
+    def test_slow_drip_handshake_hits_absolute_deadline(self):
+        import time
+
+        a, b = socket.socketpair()
+        orig = socket.create_connection
+        socket.create_connection = lambda *args, **kwargs: a
+        try:
+            t0 = time.monotonic()
+            with pytest.raises((CdpError, OSError)):
+                WebSocket("ws://127.0.0.1:9222/devtools/page/1", 0.2)
+            assert time.monotonic() - t0 < 1.0
+        finally:
+            socket.create_connection = orig
+            a.close()
+            b.close()

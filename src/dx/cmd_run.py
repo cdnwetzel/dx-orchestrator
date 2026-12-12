@@ -385,11 +385,12 @@ def _record_incomplete_safe(
 ) -> None:
     """D-29: record a terminal INCOMPLETE row for failed or empty runs.
 
+    Runs even under ``--no-evidence`` (which skips only bundle emission).
     Loud on failure and never fatal to the run's own exit code: a ledger
     bookkeeping problem must not mask a task failure or discard work.
     """
-    if args.no_evidence:
-        return
+    from .ledger_writer import LedgerWriteError
+
     diff_lines = len((snapshot[0] or "").splitlines())
     elapsed_s = max(0.0, time.time() - started_at)
     try:
@@ -406,7 +407,7 @@ def _record_incomplete_safe(
             f"{elapsed_s:.1f}s, {diff_lines} diff lines, {reason}) @ {recorded}",
             flush=True,
         )
-    except (ExecutedError, ConfigError, OSError) as exc:
+    except (ExecutedError, LedgerWriteError, ConfigError, OSError, ValueError) as exc:
         print(
             f"⚠️  Could not record INCOMPLETE for {args.task_id}: {exc}",
             file=sys.stderr,
@@ -1005,6 +1006,13 @@ def cmd_run(args: argparse.Namespace) -> None:
                 f"evidence bundle could not be written: {exc}",
                 file=sys.stderr,
                 flush=True,
+            )
+            _record_incomplete_safe(
+                args,
+                exit_code=result.returncode or 1,
+                started_at=run_started_at,
+                snapshot=snapshot,
+                reason="evidence_write_failed",
             )
             _exit(run, EXIT_ERROR)
         print(f"🧾 Evidence: {bundle_path}", flush=True)

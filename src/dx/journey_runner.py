@@ -436,7 +436,7 @@ class PsoperatorAdapter:
         self._executable = executable
         self._timeout_s = timeout_s
 
-    def _call(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def _call(self, payload: dict[str, Any], *, mutating: bool = False) -> dict[str, Any]:
         try:
             proc = subprocess.run(
                 [self._executable, "journey-step", "--request", json.dumps(payload)],
@@ -444,13 +444,23 @@ class PsoperatorAdapter:
                 text=True,
                 timeout=self._timeout_s,
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except subprocess.TimeoutExpired as exc:
+            if mutating:
+                return {"decision": "outcome_unknown", "reason_code": f"psoperator_timeout:{self._timeout_s}s"}
+            raise CdpError(f"psoperator unavailable: {exc}") from exc
+        except OSError as exc:
+            if mutating:
+                return {"decision": "outcome_unknown", "reason_code": f"psoperator_lost:{type(exc).__name__}"}
             raise CdpError(f"psoperator unavailable: {exc}") from exc
         try:
             data = json.loads(proc.stdout)
         except ValueError as exc:
+            if mutating:
+                return {"decision": "outcome_unknown", "reason_code": f"psoperator_non_json_exit_{proc.returncode}"}
             raise CdpError(f"psoperator returned non-JSON output (exit {proc.returncode})") from exc
         if not isinstance(data, dict):
+            if mutating:
+                return {"decision": "outcome_unknown", "reason_code": "psoperator_non_object_reply"}
             raise CdpError("psoperator returned a non-object reply")
         return data
 
@@ -467,8 +477,21 @@ class PsoperatorAdapter:
     def act(self, step: JourneyStep, obs: Observation) -> GateResult:
         if step.risk == "T3":
             return GateResult("refused", "t3_hard_block")
-        reply = self._call({"op": "act", "action": step.action, "risk": step.risk,
-                            "expected_state_hash": obs.state_hash})
+        obs_frame_id = obs.state.get("frame_id")
+        obs_hash = (obs.observer or {}).get("frame_hash")
+        if obs_frame_id is None or not obs_hash:
+            return GateResult("refused", "missing_observer_frame_evidence")
+        reply = self._call(
+            {
+                "op": "act",
+                "action": step.action,
+                "risk": step.risk,
+                "expected_state_hash": obs.state_hash,
+                "expected_frame_id": obs_frame_id,
+                "expected_frame_hash": obs_hash,
+            },
+            mutating=True,
+        )
         decision = str(reply.get("decision", "refused"))
         if decision not in ("approved", "refused", "outcome_unknown"):
             decision = "refused"
@@ -668,27 +691,21 @@ def run_journey(
                 break
 
             if step.vlm_checkpoint is not None:
+                # RL-007: VLM checkpoints are recorded as advisory evidence only.
+                # They never flip a mechanically green step to not_met/no_verdict;
+                # only the circuit breaker tracks repeated no_verdict failures.
                 if circuit_open:
                     rec.vlm = {"verdict": "no_verdict", "reason": "system2_circuit_open"}
-                    rec.outcome = StepOutcome.NO_VERDICT
-                    rec.duration_ms = int((time.monotonic() - started) * 1000)
-                    break
-                if vlm_judge is None or post.frame_png is None:
+                elif vlm_judge is None or post.frame_png is None:
                     rec.vlm = {"verdict": "no_verdict", "reason": "no VLM configured or no frame"}
-                    rec.outcome = StepOutcome.NO_VERDICT
-                    rec.duration_ms = int((time.monotonic() - started) * 1000)
-                    break
-                v_verdict, raw_reply = vlm_judge(post.frame_png, step.vlm_checkpoint.prompt)
-                rec.vlm = {"verdict": v_verdict.value, "raw_reply": raw_reply}
-                vlms.append({"step": step.id, "verdict": v_verdict.value, "raw_reply": raw_reply})
-                if v_verdict is not Verdict.MET:
+                else:
+                    v_verdict, raw_reply = vlm_judge(post.frame_png, step.vlm_checkpoint.prompt)
+                    rec.vlm = {"verdict": v_verdict.value, "raw_reply": raw_reply}
+                    vlms.append({"step": step.id, "verdict": v_verdict.value, "raw_reply": raw_reply})
                     if v_verdict is Verdict.NO_VERDICT:
                         consecutive_vlm_failures += 1
                         if consecutive_vlm_failures >= spec.budgets.system2_max_consecutive_failures:
                             circuit_open = True
-                    rec.outcome = StepOutcome.NOT_MET if v_verdict is Verdict.NOT_MET else StepOutcome.NO_VERDICT
-                    rec.duration_ms = int((time.monotonic() - started) * 1000)
-                    break
 
             rec.outcome = StepOutcome.MET
             consecutive_vlm_failures = 0

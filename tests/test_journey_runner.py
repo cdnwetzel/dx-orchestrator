@@ -190,10 +190,13 @@ class TestRunnerOutcomes:
             return Verdict.NO_VERDICT, "timeout"
 
         result = run_journey(spec, adapter, vlm_judge=_dead_vlm)
-        assert result.verdict is StepOutcome.NO_VERDICT
+        # RL-007: mechanical postconditions hold, so VLM no_verdict is advisory.
+        assert result.verdict is StepOutcome.MET
+        assert result.steps[0].vlm["verdict"] == "no_verdict"
+        assert result.steps[1].vlm["reason"] == "system2_circuit_open"
         assert calls == ["OK?"], "circuit breaker must trip on the first no_verdict when threshold=1"
 
-    def test_vlm_not_met_blocks_step_and_no_verdict_does_not_pass(self, tmp_path: Path):
+    def test_vlm_verdicts_are_advisory_under_rl007(self, tmp_path: Path):
         data = _spec_dict()
         data["steps"][1]["vlm_checkpoint"] = {"prompt": "Banner visible?", "consensus": False}
         spec = _load(tmp_path, data)
@@ -203,8 +206,9 @@ class TestRunnerOutcomes:
             Observation({"banner": "Matter created"}, b"png"),
         ])
         result = run_journey(spec, adapter, vlm_judge=lambda png, prompt: (Verdict.NO_VERDICT, "prose"))
-        assert result.verdict is StepOutcome.NO_VERDICT
-        assert result.passed is False
+        assert result.verdict is StepOutcome.MET
+        assert result.passed is True
+        assert result.steps[1].vlm["verdict"] == "no_verdict"
 
         adapter2 = _ScriptedAdapter([
             Observation({"route": "/new"}, None),
@@ -212,7 +216,8 @@ class TestRunnerOutcomes:
             Observation({"banner": "Matter created"}, b"png"),
         ])
         result2 = run_journey(spec, adapter2, vlm_judge=lambda png, prompt: (Verdict.NOT_MET, "NO"))
-        assert result2.verdict is StepOutcome.NOT_MET
+        assert result2.verdict is StepOutcome.MET
+        assert result2.steps[1].vlm["verdict"] == "not_met"
 
 
 class TestOfflineFixtureJourney:
@@ -354,3 +359,29 @@ class TestJourneyCliRefusals:
             args.func(args)
         assert exc.value.code == EXIT_NO_VERDICT
         assert not (tmp_path / "ev").exists()
+
+
+class TestPsoperatorAdapterTimeout:
+    def test_real_subprocess_timeout_on_mutating_act_is_outcome_unknown(self, tmp_path: Path):
+        import sys
+
+        from dx.journey_runner import PsoperatorAdapter
+
+        fake = tmp_path / "fake-psoperator"
+        fake.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys, time\n"
+            "if 'act' in sys.argv[-1]: time.sleep(5)\n"
+            "print(json.dumps({'state': {'frame_id': 1}, 'observer': {'frame_hash': 'a' * 64}}))\n"
+        )
+        fake.chmod(0o755)
+        data = _spec_dict()
+        data["target"] = {"surface": "windows_uia"}
+        data["steps"] = [
+            {"id": "save", "action": {"kind": "click_uia", "target_element_id": "btn-save"}, "risk": "T1"}
+        ]
+        spec = _load(tmp_path, data)
+        adapter = PsoperatorAdapter(str(fake), timeout_s=0.2)
+        result = run_journey(spec, adapter)
+        assert result.verdict is StepOutcome.OUTCOME_UNKNOWN
+        assert result.exit_code == EXIT_OUTCOME_UNKNOWN

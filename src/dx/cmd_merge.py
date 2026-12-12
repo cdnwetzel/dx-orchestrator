@@ -41,6 +41,7 @@ from .config_loader import (
     get_ledger_repo_path,
 )
 from .evidence import (
+    JOURNEY_SCHEMA,
     Check,
     EvidenceError,
     MergeGateBundle,
@@ -406,8 +407,34 @@ def _verify_journey_evidence(
                 continue
         except (OSError, ValueError, EvidenceError):
             continue
-        if manifest.get("result", {}).get("passed") is not True:
-            raise LedgerError(f"bound GUI journey bundle {bundle_dir} did not pass")
+        if manifest.get("schema") != JOURNEY_SCHEMA:
+            raise LedgerError(
+                f"bound GUI journey bundle {bundle_dir} has schema {manifest.get('schema')!r}, "
+                f"expected {JOURNEY_SCHEMA!r}"
+            )
+        bound_head = str(manifest.get("source_head") or "")
+        if manifest.get("task_id") != args.task_id or not bound_head or not task_sha.startswith(bound_head):
+            raise LedgerError(
+                f"bound GUI journey bundle {bundle_dir} names task {manifest.get('task_id')!r} "
+                f"at source_head {bound_head[:12] or 'none'}, expected {args.task_id}@{task_sha[:12]}"
+            )
+        jv = manifest.get("journey_verification")
+        if (
+            not isinstance(jv, dict)
+            or jv.get("journey_id") != spec.journey_id
+            or jv.get("spec_sha256") != spec.sha256
+        ):
+            raise LedgerError(
+                f"bound GUI journey bundle {bundle_dir} journey_id/spec_sha256 does not match {spec.path.name}"
+            )
+        result = manifest.get("result")
+        if (
+            not isinstance(result, dict)
+            or result.get("passed") is not True
+            or result.get("verdict") != "met"
+            or result.get("outcome_unknown") is not False
+        ):
+            raise LedgerError(f"bound GUI journey bundle {bundle_dir} did not pass cleanly")
         _verify_bundle_integrity(bundle_dir)
         return {
             "verified": True,
