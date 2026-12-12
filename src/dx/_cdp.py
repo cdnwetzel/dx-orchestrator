@@ -1,0 +1,201 @@
+"""Minimal loopback-only Chrome DevTools Protocol client (stdlib only).
+
+Used by ``dx verify-gui --journey`` to drive a local headless Chrome for
+``web_cdp`` journeys without adding a browser-automation dependency to dx.
+Only ``ws://127.0.0.1`` (or ``localhost``) debugging endpoints are accepted:
+CDP over plaintext TCP to a remote host would hand page control to the network.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import socket
+import struct
+import urllib.error
+import urllib.request
+from typing import Any
+from urllib.parse import urlparse
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+class CdpError(RuntimeError):
+    """The CDP endpoint was unreachable or returned an error."""
+
+
+def _validate_ws_url(url: str) -> tuple[str, int, str]:
+    parsed = urlparse(url)
+    if parsed.scheme != "ws" or parsed.hostname not in _LOOPBACK_HOSTS or parsed.port is None:
+        raise CdpError(f"refusing non-loopback CDP websocket URL: {url!r}")
+    return parsed.hostname, parsed.port, parsed.path
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise CdpError("websocket closed mid-frame")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def encode_frame(payload: bytes, *, opcode: int = 0x1, fin: bool = True, mask: bool = True) -> bytes:
+    """Encode one WebSocket frame. Client frames are masked per RFC 6455 §5.3."""
+    first = (0x80 if fin else 0) | (opcode & 0x0F)
+    n = len(payload)
+    mask_bit = 0x80 if mask else 0
+    if n < 126:
+        header = struct.pack("!BB", first, mask_bit | n)
+    elif n <= 0xFFFF:
+        header = struct.pack("!BBH", first, mask_bit | 126, n)
+    else:
+        header = struct.pack("!BBQ", first, mask_bit | 127, n)
+    if not mask:
+        return header + payload
+    key = os.urandom(4)
+    masked = bytes(b ^ key[i % 4] for i, b in enumerate(payload))
+    return header + key + masked
+
+
+def decode_frame(sock: socket.socket) -> tuple[int, bool, bytes]:
+    """Read one frame, returning (opcode, fin, unmasked payload)."""
+    b1, b2 = _recv_exact(sock, 2)
+    fin = bool(b1 & 0x80)
+    opcode = b1 & 0x0F
+    masked = bool(b2 & 0x80)
+    length = b2 & 0x7F
+    if length == 126:
+        (length,) = struct.unpack("!H", _recv_exact(sock, 2))
+    elif length == 127:
+        (length,) = struct.unpack("!Q", _recv_exact(sock, 8))
+    key = _recv_exact(sock, 4) if masked else b""
+    payload = _recv_exact(sock, length) if length else b""
+    if masked:
+        payload = bytes(b ^ key[i % 4] for i, b in enumerate(payload))
+    return opcode, fin, payload
+
+
+class WebSocket:
+    """A blocking RFC 6455 client socket with a hard deadline on every read."""
+
+    def __init__(self, url: str, timeout_s: float) -> None:
+        host, port, path = _validate_ws_url(url)
+        self._sock = socket.create_connection((host, port), timeout=timeout_s)
+        self._sock.settimeout(timeout_s)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        request = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self._sock.sendall(request.encode("ascii"))
+        response = bytearray()
+        while b"\r\n\r\n" not in response:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise CdpError("CDP endpoint closed during websocket handshake")
+            response.extend(chunk)
+        head = bytes(response).split(b"\r\n\r\n", 1)[0]
+        if not head.startswith(b"HTTP/1.1 101"):
+            self._sock.close()
+            raise CdpError(f"websocket upgrade refused: {head.splitlines()[0]!r}")
+        accept = base64.b64encode(hashlib.sha1((key + _GUID).encode("ascii")).digest()).decode()
+        if accept.encode("ascii") not in head:
+            self._sock.close()
+            raise CdpError("websocket handshake Sec-WebSocket-Accept mismatch")
+
+    def send_text(self, text: str) -> None:
+        self._sock.sendall(encode_frame(text.encode("utf-8")))
+
+    def recv_text(self) -> str:
+        parts: list[bytes] = []
+        while True:
+            opcode, fin, payload = decode_frame(self._sock)
+            if opcode == 0x8:
+                raise CdpError("websocket closed by peer")
+            if opcode == 0x9:  # ping -> pong
+                self._sock.sendall(encode_frame(payload, opcode=0xA))
+                continue
+            if opcode == 0xA:  # pong
+                continue
+            if opcode in (0x0, 0x1, 0x2):
+                parts.append(payload)
+                if fin:
+                    return b"".join(parts).decode("utf-8")
+                continue
+            raise CdpError(f"unsupported websocket opcode {opcode}")
+
+    def close(self) -> None:
+        try:
+            self._sock.sendall(encode_frame(b"", opcode=0x8))
+        except OSError:
+            pass
+        self._sock.close()
+
+
+class CdpSession:
+    """One attached CDP page target."""
+
+    def __init__(self, ws: WebSocket) -> None:
+        self._ws = ws
+        self._next_id = 1
+
+    @classmethod
+    def attach(cls, host: str, port: int, timeout_s: float = 10.0) -> CdpSession:
+        if host not in _LOOPBACK_HOSTS:
+            raise CdpError(f"CDP attach is loopback-only, got {host!r}")
+        url = f"http://{host}:{port}/json/list"
+        try:
+            with urllib.request.urlopen(url, timeout=timeout_s) as resp:
+                targets = json.loads(resp.read().decode("utf-8"))
+        except (OSError, urllib.error.URLError, ValueError) as exc:
+            raise CdpError(f"cannot list CDP targets at {url}: {exc}") from exc
+        pages = [t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+        if not pages:
+            raise CdpError(f"no attachable page target at {url}")
+        return cls(WebSocket(str(pages[0]["webSocketDebuggerUrl"]), timeout_s))
+
+    def call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        msg_id = self._next_id
+        self._next_id += 1
+        self._ws.send_text(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
+        while True:
+            reply = json.loads(self._ws.recv_text())
+            if reply.get("id") != msg_id:
+                continue  # CDP event notification
+            if "error" in reply:
+                raise CdpError(f"CDP {method} failed: {reply['error']}")
+            result = reply.get("result")
+            return result if isinstance(result, dict) else {}
+
+    def evaluate(self, expression: str) -> Any:
+        result = self.call(
+            "Runtime.evaluate",
+            {"expression": expression, "returnByValue": True, "awaitPromise": True},
+        )
+        if "exceptionDetails" in result:
+            raise CdpError(f"page script raised: {result['exceptionDetails']}")
+        remote = result.get("result") or {}
+        return remote.get("value")
+
+    def navigate(self, url: str) -> None:
+        self.call("Page.enable")
+        self.call("Page.navigate", {"url": url})
+
+    def screenshot_png(self) -> bytes:
+        self.call("Page.enable")
+        data = self.call("Page.captureScreenshot", {"format": "png"}).get("data")
+        if not isinstance(data, str):
+            raise CdpError("Page.captureScreenshot returned no data")
+        return base64.b64decode(data)
+
+    def close(self) -> None:
+        self._ws.close()
