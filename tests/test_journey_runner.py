@@ -268,3 +268,89 @@ class TestOfflineFixtureJourney:
 
     def test_pytest_exit_code_constants_match_cli_contract(self):
         assert (EXIT_MET, EXIT_NOT_MET, EXIT_NO_VERDICT, EXIT_OUTCOME_UNKNOWN) == (0, 1, 2, 3)
+
+
+class TestCdpAdapter:
+    def _adapter(self, tmp_path: Path, eval_results: list) -> tuple[CdpAdapter, list]:
+        spec = _load(tmp_path, _spec_dict())
+        calls: list[tuple] = []
+
+        class _FakeCdp:
+            def evaluate(self, expr):
+                calls.append(("eval", expr))
+                return eval_results.pop(0) if eval_results else True
+
+            def navigate(self, url):
+                calls.append(("nav", url))
+
+            def call(self, method, params=None):
+                calls.append((method, params))
+                return {}
+
+            def screenshot_png(self):
+                return b"png"
+
+            def close(self):
+                calls.append(("close",))
+
+        return CdpAdapter(_FakeCdp(), spec, 2.0), calls
+
+    def test_navigate_and_press_key(self, tmp_path: Path):
+        adapter, calls = self._adapter(tmp_path, [])
+        step = _load(tmp_path, _spec_dict()).steps[0]
+        assert adapter.act(step, Observation({}, None)).decision == "approved"
+        assert ("nav", "http://127.0.0.1:4173/new") in calls
+
+    def test_fill_form_missing_selector_refuses(self, tmp_path: Path):
+        adapter, _ = self._adapter(tmp_path, [False])
+        step = _load(tmp_path, _spec_dict()).steps[0]
+        step = type(step)(**{**step.__dict__, "action": {
+            "kind": "fill_form", "fields": {"[name=missing]": "x"}
+        }})
+        gate = adapter.act(step, Observation({}, None))
+        assert gate.decision == "refused"
+        assert "field_not_found" in gate.reason_code
+
+    def test_click_missing_element_refuses(self, tmp_path: Path):
+        adapter, _ = self._adapter(tmp_path, [False])
+        step = _load(tmp_path, _spec_dict()).steps[1]
+        gate = adapter.act(step, Observation({}, None))
+        assert gate.decision == "refused"
+        assert "element_not_found" in gate.reason_code
+
+    def test_observe_wraps_non_dict_state_extractor_result(self, tmp_path: Path):
+        adapter, _ = self._adapter(tmp_path, ["not-a-dict"])
+        step = _load(tmp_path, _spec_dict()).steps[0]
+        obs = adapter.observe(step)
+        assert obs.state == {"value": "not-a-dict"}
+        assert obs.frame_sha256 is not None
+
+
+class TestJourneyCliRefusals:
+    def test_observer_required_without_key_exits_2(self, tmp_path: Path, monkeypatch, capsys):
+        from dx.cli import build_parser
+
+        monkeypatch.delenv("PSOPERATOR_OBSERVER_ATTESTATION_KEY_PATH", raising=False)
+        data = _spec_dict()
+        data["target"]["observer_attestation"] = "required"
+        spec_path = _load(tmp_path, data).path
+        args = build_parser().parse_args([
+            "verify-gui", "--journey", str(spec_path), "--json"
+        ])
+        with pytest.raises(SystemExit) as exc:
+            args.func(args)
+        assert exc.value.code == EXIT_NO_VERDICT
+        assert "PSOPERATOR_OBSERVER_ATTESTATION_KEY_PATH" in capsys.readouterr().out
+
+    def test_invalid_spec_exits_2_without_writing_bundle(self, tmp_path: Path, capsys):
+        from dx.cli import build_parser
+
+        bad = tmp_path / "bad.yaml"
+        bad.write_text("version: 2\nsteps: []\n")
+        args = build_parser().parse_args([
+            "verify-gui", "--journey", str(bad), "--evidence-dir", str(tmp_path / "ev"), "--json"
+        ])
+        with pytest.raises(SystemExit) as exc:
+            args.func(args)
+        assert exc.value.code == EXIT_NO_VERDICT
+        assert not (tmp_path / "ev").exists()
