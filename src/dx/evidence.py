@@ -105,6 +105,29 @@ GUI_DEFAULT_BOUNDARY: tuple[str, ...] = (
 )
 
 
+JOURNEY_SCHEMA = "dx.gui_verification.v2"
+
+#: Policy text for the journey-verification family (RL-007). Same standing as
+#: DEFAULT_BOUNDARY — a `compliance-privacy` judgement Anchored to a named human.
+JOURNEY_DEFAULT_BOUNDARY: tuple[str, ...] = (
+    "This bundle records that a versioned journey ran against one build in one "
+    "environment and that its mechanical postconditions held at the recorded "
+    "steps. It does not prove the absence of untested paths.",
+    "A passing result means every mechanical precondition and postcondition held "
+    "and every requested VLM checkpoint returned `met`. It is not a human "
+    "approval and not a code review.",
+    "VLM checkpoints are advisory flags under RL-007: a `not_met` or `no_verdict` "
+    "stops the merge gate, while a `met` grants nothing on its own.",
+    "An `outcome_unknown` result means a mutating response was lost after "
+    "dispatch. It is never counted as a pass or silently resubmitted.",
+    "Frames and state extracts passed capture-time redaction (RL-011). Hashes "
+    "bind to the redacted artifacts stored here, not to unredacted pixels.",
+    "This receipt is tamper-evident (`SHA256SUMS`), not signed; the ledger "
+    "`EVIDENCE` row and RL-003 signature supply tamper evidence over time and "
+    "approval.",
+)
+
+
 MERGE_SCHEMA = "dx.merge_gate.v1"
 
 #: Policy text for the merge-gate family. RL-003 is the binding gate; a GUI
