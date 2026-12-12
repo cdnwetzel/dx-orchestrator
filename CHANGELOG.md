@@ -7,7 +7,18 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-_Nothing yet._
+### Added
+
+- **Journey-based GUI verification (`dx verify-gui --journey`, `dx merge --journey`).**
+  A strict `version: 2` YAML loader rejects unknown keys and missing `base_url`
+  hosts at load time. The closed-loop runner observes, checks preconditions in
+  code, gates and actuates once (loopback-only CDP for `web_cdp`, an isolated
+  workspace for `windows_fixture`, or PSOperator for `windows_uia`), settles,
+  and verifies mechanical postconditions. It writes `dx.gui_verification.v2`
+  bundles (protected from pruning by `summarize_store`), exits `3` on a lost
+  mutating response without resubmitting, and lets `dx merge --journey` require
+  a green, untampered bundle bound into the ledger against the exact candidate
+  commit before the RL-003 signature is checked.
 
 ## [0.26.0] — 2026-10-19
 

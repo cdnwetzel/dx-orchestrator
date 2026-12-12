@@ -206,6 +206,11 @@ def register_verify_subcommand(subparsers: SubParsers) -> None:
         help="Task id the evidence bundle is filed under (default: verify-gui)",
     )
     parser.add_argument(
+        "--source-head",
+        type=str,
+        help="Candidate commit SHA the journey ran against (bound into the EVIDENCE row)",
+    )
+    parser.add_argument(
         "--no-evidence",
         action="store_true",
         help="Skip the dx.gui_verification.v1 bundle (the check still runs)",

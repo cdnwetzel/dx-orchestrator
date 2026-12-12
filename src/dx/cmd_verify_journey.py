@@ -122,7 +122,12 @@ def _make_vlm_judge(args: argparse.Namespace) -> VlmJudge | None:
 
 
 def _bind_journey_evidence(
-    ledger_repo: Path, task_id: str, digest: str, spec_path: Path, spec_sha256: str
+    ledger_repo: Path,
+    task_id: str,
+    digest: str,
+    spec_path: Path,
+    spec_sha256: str,
+    candidate_sha: str | None,
 ) -> str:
     """Append an EVIDENCE row binding the v2 bundle digest into the chain.
 
@@ -140,6 +145,7 @@ def _bind_journey_evidence(
             evidence=(
                 f"dx.gui_verification.v2 sha256:{digest} "
                 f"spec={spec_path.name} spec_sha256:{spec_sha256}"
+                + (f" candidate={candidate_sha}" if candidate_sha else "")
             ),
             prev_hash=head,
         )
@@ -196,6 +202,7 @@ def run_journey_command(args: argparse.Namespace) -> None:
                 digest,
                 spec_path,
                 spec.sha256,
+                args.source_head,
             )
     except (CdpError, EvidenceError, OSError) as exc:
         _emit_error(args, str(exc))

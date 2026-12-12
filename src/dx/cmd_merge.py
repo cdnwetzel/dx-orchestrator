@@ -131,6 +131,11 @@ def register_merge_subcommand(subparsers: SubParsers) -> None:
         "--expected", help="Expected GUI state (used with --verify-gui)"
     )
     parser.add_argument(
+        "--journey",
+        help="Require a green, ledger-bound dx.gui_verification.v2 run of this "
+        "journey spec against the candidate commit before verifying the signature",
+    )
+    parser.add_argument(
         "--force",
         action="store_true",
         help=(
@@ -319,6 +324,100 @@ def _looks_like_head(value: str) -> bool:
 def _norm(name: str | None) -> str:
     """Case- and whitespace-insensitive compare for author vs signer names."""
     return (name or "").strip().lower()
+
+
+def _verify_bundle_integrity(bundle_dir: Path) -> None:
+    """Re-hash every file listed in SHA256SUMS so a swapped frame is caught at
+    merge time, not merely recorded at verification time."""
+    import hashlib
+
+    sums_path = bundle_dir / "SHA256SUMS"
+    try:
+        lines = sums_path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise EvidenceError(f"cannot read {sums_path}: {exc}") from exc
+    if not lines:
+        raise EvidenceError(f"empty SHA256SUMS in {bundle_dir}")
+    for line in lines:
+        digest, _, rel = line.partition("  ")
+        target = (bundle_dir / rel).resolve()
+        if not rel or not target.is_relative_to(bundle_dir.resolve()) or not target.is_file():
+            raise EvidenceError(f"invalid SHA256SUMS entry {rel!r} in {bundle_dir}")
+        actual = hashlib.sha256(target.read_bytes()).hexdigest()
+        if actual != digest:
+            raise EvidenceError(f"bundle artifact {rel} failed its SHA256SUMS check")
+
+
+def _verify_journey_evidence(
+    args: argparse.Namespace, ledger_repo: Path, task_sha: str
+) -> dict[str, object]:
+    """Check that a green ``dx.gui_verification.v2`` run of ``args.journey``
+    against *this* candidate is bound into the ledger before the human signed.
+
+    The RL-003 signature verified below covers ``current_head``, which already
+    contains this EVIDENCE row — so the human's signature commits to the exact
+    GUI bundle, and an edited spec or a different candidate commit refuses.
+    """
+    from .journey_spec import JourneySpecError, load_journey_spec
+
+    try:
+        spec = load_journey_spec(Path(args.journey).expanduser())
+    except JourneySpecError as exc:
+        rec_fail = f"journey spec error: {exc}"
+        raise LedgerError(rec_fail) from exc
+
+    rows = [r for r in task_rows(ledger_repo, args.task_id) if r.get("action") == "EVIDENCE"]
+    bound: dict[str, str] | None = None
+    for row in rows:
+        evidence = str(row.get("evidence", ""))
+        if not evidence.startswith("dx.gui_verification.v2 sha256:"):
+            continue
+        fields = dict(part.split(":", 1) for part in evidence.split() if ":" in part)
+        for part in evidence.split():
+            if part.startswith("candidate="):
+                fields["candidate"] = part.split("=", 1)[1]
+        if "sha256" in fields and "spec_sha256" in fields:
+            bound = fields
+    if bound is None:
+        raise LedgerError(
+            f"no ledger-bound dx.gui_verification.v2 run for {args.task_id}; "
+            f"run `dx verify-gui --journey {args.journey} --task {args.task_id} "
+            f"--source-head {task_sha[:12]} --bind-ledger <repo>` first and re-sign"
+        )
+    digest = bound["sha256"]
+    if bound["spec_sha256"] != spec.sha256:
+        raise LedgerError(
+            f"journey spec {spec.path.name} changed after verification "
+            f"(bound {bound['spec_sha256'][:16]}…, current {spec.sha256[:16]}…); "
+            f"re-run the journey and re-sign"
+        )
+    if bound.get("candidate") != task_sha:
+        raise LedgerError(
+            f"journey verified candidate {bound.get('candidate', 'none')[:12]}, "
+            f"not {task_sha[:12]}; a green GUI run of one commit never admits another"
+        )
+
+    evidence_root = _evidence_root(args)
+    for manifest_path in sorted((evidence_root / args.task_id).glob("*/manifest.json")):
+        bundle_dir = manifest_path.parent
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if bundle_digest(bundle_dir) != digest:
+                continue
+        except (OSError, ValueError, EvidenceError):
+            continue
+        if manifest.get("result", {}).get("passed") is not True:
+            raise LedgerError(f"bound GUI journey bundle {bundle_dir} did not pass")
+        _verify_bundle_integrity(bundle_dir)
+        return {
+            "verified": True,
+            "verdict": "met",
+            "answer": f"dx.gui_verification.v2 sha256:{digest[:16]}… (candidate {task_sha[:12]})",
+        }
+    raise LedgerError(
+        f"bound GUI journey bundle sha256:{digest[:16]}… for {args.task_id} "
+        f"is missing from {evidence_root / args.task_id}"
+    )
 
 
 def _tier_evidence(decision: TierDecision, sod_exception: str | None, mechanism: str | None) -> str:
@@ -581,6 +680,19 @@ def _run_merge(args: argparse.Namespace, rec: dict[str, object]) -> None:
             # was appended, leaving SIGNED without MERGED and the checkout
             # mid-merge (AskPS WP-3 design §1).
             _precheck_merge(args, target, task_sha, rec)
+
+        # (0d) Journey-based GUI verification: the green v2 bundle's digest
+        # must already sit in the ledger against this exact candidate commit,
+        # so the signature checked below commits to the GUI evidence.
+        if args.journey:
+            try:
+                rec["gui"] = _verify_journey_evidence(args, ledger_repo, task_sha)
+            except (LedgerError, EvidenceError) as exc:
+                rec["failure"] = "gui_journey_not_bound"
+                _fail(str(exc))
+            gui_info = rec["gui"]
+            assert isinstance(gui_info, dict)
+            _ok(f"Journey GUI evidence bound: {gui_info['answer']}")
 
         # (1) Signature verifies against a currently-valid key in docs/keys/
         signer = verify_detached_signature(sig_path, msg_path, ledger_repo)

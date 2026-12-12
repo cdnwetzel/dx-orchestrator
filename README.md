@@ -40,7 +40,7 @@ so every way the gate *fails* can be reproduced. It attests to no real work.
 Point `DX_LEDGER_REPO`, or `ledger.repo` in the manifest, at your own ledger to
 gate real merges.
 
-The test suite is the part built to be evaluated from outside: 1307 tests
+The test suite is the part built to be evaluated from outside: 1357 tests
 collected — all pass in a full local run with psoperator and Pillow installed;
 without them those tests skip (CI installs them), and the count-claim
 check itself stands down unless the invocation is exactly `pytest tests` —
@@ -90,12 +90,12 @@ walkthrough from a clean box to a real code-generation task.
 | `dx roles list` | List role cards (filter by `--fit`, `--seat`, `--anchored`, `--slug`; `--json`) |
 | `dx roles validate` | Structural checks on role cards |
 | `dx run` | Load role card → inject mandate → route to hardware → invoke pxx |
-| `dx merge` | Merge gate: RL-003 checks, the `approval_tier` check over the chain diff, then `git merge --no-ff` (`--repo`) and `SIGNED`/`MERGED` rows carrying `approval_tier=`, `mechanism=` (from the key registry) and `sod_exception=` when the author signed → writes a `dx.merge_gate.v1` bundle |
+| `dx merge` | Merge gate: RL-003 checks, the `approval_tier` check over the chain diff, then `git merge --no-ff` (`--repo`) and `SIGNED`/`MERGED` rows carrying `approval_tier=`, `mechanism=` (from the key registry) and `sod_exception=` when the author signed → writes a `dx.merge_gate.v1` bundle. With `--journey <spec>`, requires a green, untampered `dx.gui_verification.v2` bundle bound into the ledger against the exact candidate commit *before* the signature check |
 | `dx tier` | Which approval a task's candidate needs (`single-reviewer`, `two-human`, `control-plane`) and who may sign — the merge gate's decision, read-only (`--json`) |
 | `dx learn` | Continuous improvement, recommend-only: `run` reads pxx runs, the verified ledger, the psoperator audit chain and review manifests and ranks proposals; `queue`/`show`; a named human `accept`s (→ a dx task spec) or `reject`s; `link` names the implementing task; `efficacy` reports the observed before/after change in the metric fixed when it was proposed (correlational, not causal); `recover` completes or precisely refuses an interrupted store transaction. Never writes to the ledger; see `docs/learn.md` |
-| `dx verify-gui` | Capture screen (SSH or PSOperator observer) → check with a VLM → write a `dx.gui_verification.v1` bundle |
+| `dx verify-gui` | Capture screen (SSH or PSOperator observer) → check with a VLM → write a `dx.gui_verification.v1` bundle; or with `--journey <spec>`, run a closed-loop multi-step journey (`web_cdp` over loopback CDP, `windows_fixture` offline workspace, or `windows_uia` via PSOperator) → write a `dx.gui_verification.v2` bundle (`--source-head <sha> --bind-ledger <repo>` binds an `EVIDENCE` row before signing) |
 
-Exit codes: `0` success, `1` error or gate failure, `2` Anchored role refused, `3` the task itself failed, `4` the task finished but the checkout is parked on its task branch (branch mode; a person returns it).
+Exit codes: `0` success, `1` error or gate failure, `2` Anchored role refused, `3` the task itself failed, `4` the task finished but the checkout is parked on its task branch (branch mode; a person returns it). For `dx verify-gui --journey` specifically: `0` all steps `met`, `1` a postcondition `not_met` or the gatekeeper `refused` the action, `2` config/adapter error, settle timeout, or VLM `no_verdict`, and `3` `outcome_unknown` (a mutating response was lost after dispatch — never auto-resubmitted).
 
 `2` is reserved for dx's own governance decision and is never produced by a tool dx shells out to — pxx exits 2 in the wild, so its code is printed rather than returned. If you read `2`, policy refused the run; if you read `3`, the run was allowed and the work failed.
 
@@ -145,6 +145,8 @@ block whose first line is that the answer is advisory evidence, never a proof
 (RL-007 — `dx merge` still requires a GPG signature). Same
 `--evidence-dir` / `DX_EVIDENCE_DIR` / `--no-evidence` controls; `--task` sets
 the id it is filed under (default `verify-gui`). Add `--observer` and the bundle also carries a **verified** PSOperator observer attestation bound to the exact frame by hash (signature and freshness checked, `PSOPERATOR_OBSERVER_ATTESTATION_KEY_PATH` required); it fails closed if that provenance cannot be obtained.
+
+`dx verify-gui --journey` writes `dx.gui_verification.v2`: the exact `version: 2` YAML spec and state extractor, plus per-step pre/post state hashes, frames, gatekeeper decision, locator rung, settle timing, and mechanical postcondition results. Every mechanical assertion runs in code (RL-007); VLM checkpoints run only where the spec asks for one, and a `not_met` or `no_verdict` blocks the run. Losing the observer stops the journey immediately rather than clicking blind; losing a mutating response exits `3` (`outcome_unknown`) without resubmitting. `summarize_store()` counts `v2` bundles as referenceable so the evidence pruner never deletes a bundle a ledger `EVIDENCE` row names.
 
 `dx.staged_action.v1` is the fourth family, for the desktop staging layer: a proposed multi-step action bound to a perceived world-state, with a bundle-level risk class and the named human seat it routes to — a draft for a human to approve, never an act. See `docs/` and the `workflow-stager` / `workflow-operator` role cards.
 
