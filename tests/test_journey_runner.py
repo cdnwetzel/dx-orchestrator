@@ -385,3 +385,25 @@ class TestPsoperatorAdapterTimeout:
         result = run_journey(spec, adapter)
         assert result.verdict is StepOutcome.OUTCOME_UNKNOWN
         assert result.exit_code == EXIT_OUTCOME_UNKNOWN
+
+    def test_real_subprocess_invalid_json_on_mutating_act_is_outcome_unknown(self, tmp_path: Path):
+        import sys
+
+        from dx.journey_runner import PsoperatorAdapter
+
+        fake = tmp_path / "fake-psoperator-badjson"
+        fake.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "if 'act' in sys.argv[-1]: print('not json')\n"
+            "else: print(json.dumps({'state': {'frame_id': 1}, 'observer': {'frame_hash': 'a' * 64}}))\n"
+        )
+        fake.chmod(0o755)
+        data = _spec_dict()
+        data["target"] = {"surface": "windows_uia"}
+        data["steps"] = [
+            {"id": "save", "action": {"kind": "click_uia", "target_element_id": "btn-save"}, "risk": "T1"}
+        ]
+        result = run_journey(_load(tmp_path, data), PsoperatorAdapter(str(fake), timeout_s=2.0))
+        assert result.verdict is StepOutcome.OUTCOME_UNKNOWN
+        assert result.exit_code == EXIT_OUTCOME_UNKNOWN

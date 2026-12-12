@@ -142,10 +142,15 @@ class WebSocket:
             self._sock.close()
             raise
 
-    def send_text(self, text: str) -> None:
-        if len(text.encode("utf-8")) > _MAX_FRAME_BYTES:
+    def send_text(self, text: str, timeout_s: float | None = None) -> None:
+        payload = text.encode("utf-8")
+        if len(payload) > _MAX_FRAME_BYTES:
             raise CdpError("outgoing CDP message exceeds 16 MiB cap")
-        self._sock.sendall(encode_frame(text.encode("utf-8")))
+        _apply_deadline(
+            self._sock,
+            time.monotonic() + (getattr(self, "_timeout_s", 10.0) if timeout_s is None else timeout_s),
+        )
+        self._sock.sendall(encode_frame(payload))
 
     def recv_text(self, timeout_s: float | None = None) -> str:
         default_timeout = getattr(self, "_timeout_s", 10.0)
@@ -211,7 +216,10 @@ class CdpSession:
         msg_id = self._next_id
         self._next_id += 1
         deadline = time.monotonic() + self._timeout_s
-        self._ws.send_text(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
+        self._ws.send_text(
+            json.dumps({"id": msg_id, "method": method, "params": params or {}}),
+            timeout_s=self._timeout_s,
+        )
         for _ in range(_MAX_EVENT_FRAMES + 1):
             remaining = deadline - time.monotonic()
             if remaining <= 0:

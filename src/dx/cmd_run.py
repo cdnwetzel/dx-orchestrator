@@ -1062,7 +1062,15 @@ def cmd_run(args: argparse.Namespace) -> None:
     # done, awaiting review" and "nothing happened" were indistinguishable.
     # Fourteen tasks sat in that ambiguity on 2026-09-21 and were classified by
     # hand afterwards, from memory and git archaeology.
-    if produced_changes and not args.no_evidence:
+    if produced_changes and args.no_evidence:
+        _record_incomplete_safe(
+            args,
+            exit_code=0,
+            started_at=run_started_at,
+            snapshot=snapshot,
+            reason="no_evidence_bundle",
+        )
+    elif produced_changes:
         # Only a commit is a candidate. Changes that exist only in the
         # worktree (--no-commit, or a commit pxx did not make) leave HEAD where
         # the run found it; recording EXECUTED then would bind the PRE-run

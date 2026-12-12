@@ -170,3 +170,63 @@ class TestCmdRunIntegration:
         last = json.loads((ledger / "ledger.jsonl").read_text().splitlines()[-1])
         assert f"reason={expected_reason}" in last["evidence"]
         assert f"exit_code={pxx_rc}" in last["evidence"]
+
+    def _setup_scope(self, tmp_path: Path, monkeypatch, ledger: Path, pxx_rc: int) -> Path:
+        scope = tmp_path / "scope-ne"
+        scope.mkdir()
+        for args in (
+            ("init", "-q"),
+            ("config", "user.email", "t@e.invalid"),
+            ("config", "user.name", "t"),
+        ):
+            subprocess.run(["git", "-C", str(scope), *args], check=True, capture_output=True)
+        (scope / "a.txt").write_text("base\n")
+        subprocess.run(["git", "-C", str(scope), "add", "-A"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(scope), "commit", "-qm", "base"], check=True, capture_output=True)
+        monkeypatch.setattr("dx.cmd_run._resolve_pxx", lambda: "/fake/bin/pxx")
+        monkeypatch.setattr("dx.cmd_run.get_ledger_repo_path", lambda: ledger)
+        real_run = subprocess.run
+
+        def _fake_run(cmd, env=None, **kw):
+            if cmd and cmd[0] == "/fake/bin/pxx":
+                return subprocess.CompletedProcess(cmd, pxx_rc)
+            return real_run(cmd, env=env, **kw)
+
+        monkeypatch.setattr("dx.cmd_run.subprocess.run", _fake_run)
+        monkeypatch.setattr(
+            "dx.cmd_run.collect_run_facts",
+            lambda *a, **k: type(
+                "F", (), {"artifacts": {}, "tests": None, "review": None, "settle": None}
+            )(),
+        )
+        return scope
+
+    def test_no_evidence_run_still_records_incomplete(self, ledger: Path, tmp_path: Path, monkeypatch):
+        scope = self._setup_scope(tmp_path, monkeypatch, ledger, 3)
+        args = build_parser().parse_args(
+            ["run", "T-0077", "--required_role", "widget-engineer", "-m", "x",
+             "--scope", str(scope), "--no-commit", "--no-evidence"]
+        )
+        with pytest.raises(SystemExit) as exc:
+            args.func(args)
+        assert exc.value.code == 3
+        last = json.loads((ledger / "ledger.jsonl").read_text().splitlines()[-1])
+        assert last["action"] == "INCOMPLETE"
+        assert "reason=pxx_exit_3" in last["evidence"]
+
+    def test_ledger_write_error_does_not_mask_task_exit(self, ledger: Path, tmp_path: Path, monkeypatch):
+        from dx.ledger_writer import LedgerWriteError
+
+        scope = self._setup_scope(tmp_path, monkeypatch, ledger, 3)
+
+        def _boom(*a, **k):
+            raise LedgerWriteError("disk full")
+
+        monkeypatch.setattr("dx.cmd_run.record_incomplete", _boom)
+        args = build_parser().parse_args(
+            ["run", "T-0077", "--required_role", "widget-engineer", "-m", "x",
+             "--scope", str(scope), "--no-commit"]
+        )
+        with pytest.raises(SystemExit) as exc:
+            args.func(args)
+        assert exc.value.code == 3

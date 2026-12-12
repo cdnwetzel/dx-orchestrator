@@ -134,9 +134,16 @@ def _bind_journey_evidence(
     Appending *before* the human signs means the RL-003 signature over the new
     ledger head transitively commits to this exact GUI bundle.
     """
+    import re
+
     from .ledger_utils import LedgerError, get_ledger_head
     from .ledger_writer import LedgerWriteError, append_row, build_row
 
+    if not candidate_sha or not re.fullmatch(r"[0-9a-f]{40}", candidate_sha):
+        raise EvidenceError(
+            "--bind-ledger requires --source-head as the full 40-character candidate commit SHA "
+            "so the merge gate can bind the bundle to the exact candidate"
+        )
     try:
         head = get_ledger_head(ledger_repo)
         row = build_row(
@@ -236,9 +243,9 @@ def _write_bundle(
             ok=result.verdict.value != "outcome_unknown",
             detail=result.verdict.value,
         ),
-        "vlm_checkpoints_met": Check(
-            ok=all(s.vlm is not None and s.vlm.get("verdict") == "met" for s in result.steps if s.vlm),
-            detail=f"{len(result.vlms)} checkpoint(s) evaluated",
+        "vlm_checkpoints_advisory": Check(
+            ok=True,
+            detail=f"{len(result.vlms)} checkpoint(s) recorded (advisory only under RL-007)",
         ),
     }
     text_artifacts = {

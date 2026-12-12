@@ -132,3 +132,43 @@ class TestCdpBounds:
             socket.create_connection = orig
             a.close()
             b.close()
+
+    def test_call_event_storm_hits_absolute_deadline(self):
+        import time
+
+        from dx._cdp import CdpSession, encode_frame
+
+        a, b = socket.socketpair()
+        ws = WebSocket.__new__(WebSocket)
+        ws._sock = a
+        ws._timeout_s = 0.15
+        session = CdpSession(ws, 0.15)
+        for i in range(5):
+            b.sendall(encode_frame(f'{{"method":"Page.loadEventFired","params":{{"i":{i}}}}}'.encode()))
+        try:
+            t0 = time.monotonic()
+            with pytest.raises((CdpError, OSError)):
+                session.call("Runtime.evaluate")
+            assert time.monotonic() - t0 < 1.0
+        finally:
+            a.close()
+            b.close()
+
+    def test_target_list_size_cap_is_enforced(self, monkeypatch):
+        import io
+
+        from dx._cdp import CdpSession
+
+        class _BigResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        monkeypatch.setattr(
+            "urllib.request.urlopen",
+            lambda *a, **k: _BigResp(b"x" * (1024 * 1024 + 1)),
+        )
+        with pytest.raises(CdpError, match="1 MiB cap"):
+            CdpSession.attach("127.0.0.1", 9222, 1.0)

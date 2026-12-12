@@ -40,7 +40,7 @@ so every way the gate *fails* can be reproduced. It attests to no real work.
 Point `DX_LEDGER_REPO`, or `ledger.repo` in the manifest, at your own ledger to
 gate real merges.
 
-The test suite is the part built to be evaluated from outside: 1374 tests
+The test suite is the part built to be evaluated from outside: 1384 tests
 collected — all pass in a full local run with psoperator and Pillow installed;
 without them those tests skip (CI installs them), and the count-claim
 check itself stands down unless the invocation is exactly `pytest tests` —
@@ -146,7 +146,7 @@ block whose first line is that the answer is advisory evidence, never a proof
 `--evidence-dir` / `DX_EVIDENCE_DIR` / `--no-evidence` controls; `--task` sets
 the id it is filed under (default `verify-gui`). Add `--observer` and the bundle also carries a **verified** PSOperator observer attestation bound to the exact frame by hash (signature and freshness checked, `PSOPERATOR_OBSERVER_ATTESTATION_KEY_PATH` required); it fails closed if that provenance cannot be obtained.
 
-`dx verify-gui --journey` writes `dx.gui_verification.v2`: the exact `version: 2` YAML spec and state extractor, plus per-step pre/post state hashes, frames, gatekeeper decision, locator rung, settle timing, and mechanical postcondition results. Every mechanical assertion runs in code (RL-007); VLM checkpoints run only where the spec asks for one, and a `not_met` or `no_verdict` blocks the run. Losing the observer stops the journey immediately rather than clicking blind; losing a mutating response exits `3` (`outcome_unknown`) without resubmitting. `summarize_store()` counts `v2` bundles as referenceable so the evidence pruner never deletes a bundle a ledger `EVIDENCE` row names.
+`dx verify-gui --journey` writes `dx.gui_verification.v2`: the exact `version: 2` YAML spec and state extractor, plus per-step pre/post state hashes, frames, gatekeeper decision, locator rung, settle timing, and mechanical postcondition results. Every mechanical assertion runs in code (RL-007); VLM checkpoints run only where the spec asks for one and are recorded as advisory evidence only — repeated `no_verdict`s trip the System-2 circuit breaker, but no VLM verdict flips a mechanically green step. Losing the observer stops the journey immediately rather than clicking blind; losing a mutating response exits `3` (`outcome_unknown`) without resubmitting. `summarize_store()` counts `v2` bundles as referenceable so the evidence pruner never deletes a bundle a ledger `EVIDENCE` row names.
 
 `dx.staged_action.v1` is the fourth family, for the desktop staging layer: a proposed multi-step action bound to a perceived world-state, with a bundle-level risk class and the named human seat it routes to — a draft for a human to approve, never an act. See `docs/` and the `workflow-stager` / `workflow-operator` role cards.
 

@@ -179,3 +179,55 @@ class TestPreSignatureJourneyGate:
         rows = [json.loads(x) for x in (fake_ledger / "ledger.jsonl").read_text().splitlines()]
         assert not any(r.get("action") == "EVIDENCE" for r in rows)
         assert json.loads(capsys.readouterr().out)["verdict"] == "not_met"
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_error"),
+    [
+        ({"schema": "dx.gui_verification.v1"}, "has schema"),
+        ({"source_head": "e" * 12}, "expected T-TEST@"),
+        ({"task_id": "T-OTHER"}, "names task 'T-OTHER'"),
+        ({"journey_id": "other-journey"}, "journey_id/spec_sha256"),
+        ({"outcome_unknown": True}, "did not pass cleanly"),
+    ],
+)
+def test_bound_bundle_with_mismatched_manifest_fields_is_refused(
+    bound_journey, capsys, mutation, expected_error
+):
+    from dx.evidence import bundle_digest
+
+    _, ledger, evidence_dir, merge = bound_journey
+    manifest_path = next((evidence_dir / "T-TEST").glob("*/manifest.json"))
+    manifest = json.loads(manifest_path.read_text())
+    if "journey_id" in mutation:
+        manifest["journey_verification"]["journey_id"] = mutation["journey_id"]
+    elif "outcome_unknown" in mutation:
+        manifest["result"]["outcome_unknown"] = True
+    else:
+        manifest.update(mutation)
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+
+    bundle_dir = manifest_path.parent
+    sums_path = bundle_dir / "SHA256SUMS"
+    new_hash = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    lines = [
+        f"{new_hash}  manifest.json" if line.endswith("  manifest.json") else line
+        for line in sums_path.read_text().splitlines()
+    ]
+    sums_path.write_text("\n".join(lines) + "\n")
+    new_digest = bundle_digest(bundle_dir)
+
+    rows = [json.loads(x) for x in (ledger / "ledger.jsonl").read_text().splitlines()]
+    for row in rows:
+        if row.get("action") == "EVIDENCE":
+            row["evidence"] = row["evidence"].replace(
+                row["evidence"].split("sha256:")[1].split()[0], new_digest
+            )
+    (ledger / "ledger.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    head = _refresh_stub_head(ledger)
+    (ledger / "approvals" / "T-TEST.code_review.msg").write_text(f"T-TEST{head}code_review")
+
+    with pytest.raises(SystemExit) as exc:
+        merge()
+    assert exc.value.code == 1
+    assert expected_error in capsys.readouterr().err
