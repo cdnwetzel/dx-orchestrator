@@ -1,0 +1,409 @@
+"""Closed-loop journey runner outcomes and fixture execution."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+from dx.cmd_verify import Verdict
+from dx.journey_runner import (
+    EXIT_MET,
+    EXIT_NO_VERDICT,
+    EXIT_NOT_MET,
+    EXIT_OUTCOME_UNKNOWN,
+    CdpAdapter,
+    FixtureAdapter,
+    GateResult,
+    Observation,
+    StepOutcome,
+    run_journey,
+)
+from dx.journey_spec import JourneySpec, load_journey_spec
+
+
+def _spec_dict() -> dict:
+    return {
+        "version": 2,
+        "id": "matter-intake",
+        "title": "Matter intake",
+        "role_owner": "sdet",
+        "target": {"surface": "web_cdp", "base_url": "http://127.0.0.1:4173"},
+        "state_script": "() => ({})",
+        "budgets": {
+            "max_steps": 10,
+            "step_timeout_s": 2,
+            "vlms_max": 2,
+            "system2_circuit": {"max_consecutive_failures": 2, "open_ticks": 5},
+        },
+        "steps": [
+            {"id": "open", "action": {"kind": "navigate", "url": "/new"}, "risk": "T0",
+             "expect_state": {"route": "/new"}},
+            {"id": "submit", "action": {"kind": "click", "role": "button", "name": "Create"},
+             "risk": "T2", "expect_state": {"banner": "Matter created"}},
+        ],
+    }
+
+
+def _load(tmp_path: Path, data: dict) -> JourneySpec:
+    p = tmp_path / "journey.yaml"
+    p.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return load_journey_spec(p)
+
+
+class _ScriptedAdapter:
+    surface = "web_cdp"
+
+    def __init__(self, observations: list[Observation], decisions: list[GateResult] | None = None):
+        self.observations = list(observations)
+        self.decisions = list(decisions or [])
+        self.acted: list[str] = []
+        self.closed = False
+
+    def observe(self, step) -> Observation:
+        if len(self.observations) > 1:
+            return self.observations.pop(0)
+        return self.observations[0]
+
+    def act(self, step, obs: Observation) -> GateResult:
+        self.acted.append(step.id)
+        if self.decisions:
+            return self.decisions.pop(0)
+        return GateResult("approved", "ok")
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class TestRunnerOutcomes:
+    def test_green_journey_returns_met_and_zero(self, tmp_path: Path):
+        spec = _load(tmp_path, _spec_dict())
+        adapter = _ScriptedAdapter([
+            Observation({"route": "/new"}, b"png1"),
+            Observation({"route": "/new"}, b"png2"),
+            Observation({"banner": "Matter created"}, b"png3"),
+        ])
+        result = run_journey(spec, adapter)
+        assert result.passed is True
+        assert result.exit_code == EXIT_MET
+        assert [s.outcome for s in result.steps] == [StepOutcome.MET, StepOutcome.MET]
+        assert adapter.closed is True
+        assert "steps/001-submit/post-state.json" in result.text_artifacts
+        assert result.binary_artifacts["steps/001-submit/post-frame.png"] == b"png3"
+
+    def test_failed_postcondition_returns_not_met_and_stops(self, tmp_path: Path):
+        data = _spec_dict()
+        data["steps"].append({"id": "never", "action": {"kind": "navigate", "url": "/x"}, "risk": "T0"})
+        spec = _load(tmp_path, data)
+        adapter = _ScriptedAdapter([
+            Observation({"route": "/new"}, None),
+            Observation({"route": "/new"}, None),
+            Observation({"banner": "Validation error"}, None),
+        ])
+        result = run_journey(spec, adapter)
+        assert result.passed is False
+        assert result.exit_code == EXIT_NOT_MET
+        assert result.verdict is StepOutcome.NOT_MET
+        assert adapter.acted == ["open", "submit"], "must stop at the failed step"
+
+    def test_t3_action_is_refused_before_actuation(self, tmp_path: Path):
+        data = _spec_dict()
+        data["steps"][1]["risk"] = "T3"
+        spec = _load(tmp_path, data)
+        adapter = CdpAdapter.__new__(CdpAdapter)
+        gate = adapter.act(spec.steps[1], Observation({}, None))
+        assert gate.decision == "refused"
+        assert gate.reason_code == "t3_hard_block"
+
+    def test_gatekeeper_refusal_maps_to_refused_exit_1(self, tmp_path: Path):
+        spec = _load(tmp_path, _spec_dict())
+        adapter = _ScriptedAdapter(
+            [Observation({"route": "/new"}, None)],
+            [GateResult("approved", "ok"), GateResult("refused", "kill_switch")],
+        )
+        result = run_journey(spec, adapter)
+        assert result.verdict is StepOutcome.REFUSED
+        assert result.exit_code == EXIT_NOT_MET
+        assert result.steps[-1].gatekeeper == {
+            "decision": "refused", "reason_code": "kill_switch", "approval_ref": None
+        }
+
+    def test_lost_mutating_response_is_outcome_unknown_exit_3_never_retried(self, tmp_path: Path):
+        spec = _load(tmp_path, _spec_dict())
+        adapter = _ScriptedAdapter(
+            [Observation({"route": "/new"}, None)],
+            [GateResult("approved", "ok"), GateResult("outcome_unknown", "cdp_transport_error:lost")],
+        )
+        result = run_journey(spec, adapter)
+        assert result.verdict is StepOutcome.OUTCOME_UNKNOWN
+        assert result.exit_code == EXIT_OUTCOME_UNKNOWN
+        assert adapter.acted.count("submit") == 1, "a mutating step must never be auto-resubmitted"
+
+    def test_settle_timeout_is_no_verdict_exit_2(self, tmp_path: Path):
+        data = _spec_dict()
+        data["steps"][1]["settle"] = {"predicate": "banner != null", "quiet_ms": 0, "timeout_s": 1}
+        spec = _load(tmp_path, data)
+        adapter = _ScriptedAdapter([Observation({"route": "/new"}, None)])
+        result = run_journey(spec, adapter)
+        assert result.verdict is StepOutcome.NO_VERDICT
+        assert result.exit_code == EXIT_NO_VERDICT
+        assert result.steps[-1].settle["timed_out"] is True
+
+    def test_observer_loss_stops_immediately_never_clicks_blind(self, tmp_path: Path):
+        data = _spec_dict()
+        for i in range(3):
+            data["steps"].append({"id": f"s{i}", "action": {"kind": "navigate", "url": "/"}, "risk": "T0"})
+        spec = _load(tmp_path, data)
+
+        class _Flaky(_ScriptedAdapter):
+            calls = 0
+
+            def observe(self, step):
+                self.calls += 1
+                if self.calls > 2:
+                    from dx._cdp import CdpError
+                    raise CdpError("observer wedged")
+                return Observation({"route": "/new"}, None)
+
+        adapter = _Flaky([])
+        result = run_journey(spec, adapter)
+        assert result.verdict is StepOutcome.NO_VERDICT
+        assert result.steps[-1].gatekeeper["reason_code"] == "observer wedged"
+        assert adapter.acted == ["open"], "must not actuate once perception is lost"
+
+    def test_system2_circuit_trips_after_consecutive_vlm_no_verdicts(self, tmp_path: Path):
+        data = _spec_dict()
+        data["budgets"]["system2_circuit"] = {"max_consecutive_failures": 1, "open_ticks": 5}
+        data["steps"][0]["vlm_checkpoint"] = {"prompt": "OK?", "consensus": False}
+        data["steps"][1]["vlm_checkpoint"] = {"prompt": "Saved?", "consensus": False}
+        spec = _load(tmp_path, data)
+        adapter = _ScriptedAdapter([
+            Observation({"route": "/new"}, b"1"),
+            Observation({"route": "/new"}, b"2"),
+            Observation({"banner": "Matter created"}, b"3"),
+        ])
+        calls: list[str] = []
+
+        def _dead_vlm(png: bytes, prompt: str) -> tuple[Verdict, str]:
+            calls.append(prompt)
+            return Verdict.NO_VERDICT, "timeout"
+
+        result = run_journey(spec, adapter, vlm_judge=_dead_vlm)
+        # RL-007: mechanical postconditions hold, so VLM no_verdict is advisory.
+        assert result.verdict is StepOutcome.MET
+        assert result.steps[0].vlm["verdict"] == "no_verdict"
+        assert result.steps[1].vlm["reason"] == "system2_circuit_open"
+        assert calls == ["OK?"], "circuit breaker must trip on the first no_verdict when threshold=1"
+
+    def test_vlm_verdicts_are_advisory_under_rl007(self, tmp_path: Path):
+        data = _spec_dict()
+        data["steps"][1]["vlm_checkpoint"] = {"prompt": "Banner visible?", "consensus": False}
+        spec = _load(tmp_path, data)
+        adapter = _ScriptedAdapter([
+            Observation({"route": "/new"}, None),
+            Observation({"route": "/new"}, None),
+            Observation({"banner": "Matter created"}, b"png"),
+        ])
+        result = run_journey(spec, adapter, vlm_judge=lambda png, prompt: (Verdict.NO_VERDICT, "prose"))
+        assert result.verdict is StepOutcome.MET
+        assert result.passed is True
+        assert result.steps[1].vlm["verdict"] == "no_verdict"
+
+        adapter2 = _ScriptedAdapter([
+            Observation({"route": "/new"}, None),
+            Observation({"route": "/new"}, None),
+            Observation({"banner": "Matter created"}, b"png"),
+        ])
+        result2 = run_journey(spec, adapter2, vlm_judge=lambda png, prompt: (Verdict.NOT_MET, "NO"))
+        assert result2.verdict is StepOutcome.MET
+        assert result2.steps[1].vlm["verdict"] == "not_met"
+
+
+class TestOfflineFixtureJourney:
+    def test_njcourts_offline_fixture_happy_path_and_rerun(self, tmp_path: Path):
+        data = {
+            "version": 2,
+            "id": "njcourts-writs-offline",
+            "title": "Offline writs",
+            "role_owner": "sdet",
+            "target": {
+                "surface": "windows_fixture",
+                "isolation": {"root": "C:\\Temp\\writs-e2e"},
+            },
+            "steps": [
+                {"id": "seed", "action": {"kind": "prepare_fixture_workspace"}, "risk": "T0",
+                 "expect_files": ["share/writs-today.txt", "share/cls-dockets.txt"]},
+                {"id": "dup", "action": {"kind": "fill_uia", "text": "G2600600`nG2600600"},
+                 "risk": "T1", "expect": {"alert_contains": "listed twice"},
+                 "postconditions": [{"no_browser_launched": True}]},
+                {"id": "partial", "action": {"kind": "drop_download_fixture",
+                                             "source": "right.pdf", "as_partial": True},
+                 "risk": "T1", "expect": {"filed": False}},
+                {"id": "wrong", "action": {"kind": "drop_download_fixture",
+                                           "source": "wrong_docket.pdf"},
+                 "risk": "T1", "expect": {"filed": False, "left_in_downloads": True}},
+                {"id": "right", "action": {"kind": "drop_download_fixture", "source": "right.pdf"},
+                 "risk": "T1",
+                 "expect_files": ["C:\\Temp\\writs-e2e\\writs\\G2600600\\G2600600_writ.pdf"],
+                 "expect_log_row": {"file": "njcourts-writs-log.csv", "fileno": "G2600600",
+                                    "docket": "MER-DC-004505-26",
+                                    "forbidden_columns": ["party_name", "debtor_ssn"]}},
+                {"id": "rerun", "action": {"kind": "click_uia", "name": "Go"}, "risk": "T1",
+                 "expect": {"action_label": "NO CHANGE / already filed", "overwrite_count": 0}},
+            ],
+        }
+        spec = _load(tmp_path, data)
+        fixtures = tmp_path / "fixtures"
+        fixtures.mkdir()
+        (fixtures / "right.pdf").write_bytes(b"%PDF-1.4 stamped")
+        (fixtures / "wrong_docket.pdf").write_bytes(b"%PDF-1.4 wrong")
+        workspace = tmp_path / "ws"
+        result = run_journey(spec, FixtureAdapter(workspace, fixtures, "C:\\Temp\\writs-e2e"))
+        assert result.passed is True, json.dumps([s.as_json() for s in result.steps], indent=2)
+        assert (workspace / "Downloads" / "wrong_docket.pdf").is_file()
+        assert (workspace / "writs" / "G2600600" / "G2600600_writ.pdf").read_bytes() == b"%PDF-1.4 stamped"
+        assert not list((workspace / "writs").rglob("* 2*")), "rerun must never overwrite or duplicate"
+
+    def test_fixture_path_traversal_is_refused(self, tmp_path: Path):
+        from dx.journey_runner import _workspace_path
+
+        with pytest.raises(ValueError, match="escapes"):
+            _workspace_path(tmp_path / "ws", "../../etc/passwd")
+
+    def test_pytest_exit_code_constants_match_cli_contract(self):
+        assert (EXIT_MET, EXIT_NOT_MET, EXIT_NO_VERDICT, EXIT_OUTCOME_UNKNOWN) == (0, 1, 2, 3)
+
+
+class TestCdpAdapter:
+    def _adapter(self, tmp_path: Path, eval_results: list) -> tuple[CdpAdapter, list]:
+        spec = _load(tmp_path, _spec_dict())
+        calls: list[tuple] = []
+
+        class _FakeCdp:
+            def evaluate(self, expr):
+                calls.append(("eval", expr))
+                return eval_results.pop(0) if eval_results else True
+
+            def navigate(self, url):
+                calls.append(("nav", url))
+
+            def call(self, method, params=None):
+                calls.append((method, params))
+                return {}
+
+            def screenshot_png(self):
+                return b"png"
+
+            def close(self):
+                calls.append(("close",))
+
+        return CdpAdapter(_FakeCdp(), spec, 2.0), calls
+
+    def test_navigate_and_press_key(self, tmp_path: Path):
+        adapter, calls = self._adapter(tmp_path, [])
+        step = _load(tmp_path, _spec_dict()).steps[0]
+        assert adapter.act(step, Observation({}, None)).decision == "approved"
+        assert ("nav", "http://127.0.0.1:4173/new") in calls
+
+    def test_fill_form_missing_selector_refuses(self, tmp_path: Path):
+        adapter, _ = self._adapter(tmp_path, [False])
+        step = _load(tmp_path, _spec_dict()).steps[0]
+        step = type(step)(**{**step.__dict__, "action": {
+            "kind": "fill_form", "fields": {"[name=missing]": "x"}
+        }})
+        gate = adapter.act(step, Observation({}, None))
+        assert gate.decision == "refused"
+        assert "field_not_found" in gate.reason_code
+
+    def test_click_missing_element_refuses(self, tmp_path: Path):
+        adapter, _ = self._adapter(tmp_path, [False])
+        step = _load(tmp_path, _spec_dict()).steps[1]
+        gate = adapter.act(step, Observation({}, None))
+        assert gate.decision == "refused"
+        assert "element_not_found" in gate.reason_code
+
+    def test_observe_wraps_non_dict_state_extractor_result(self, tmp_path: Path):
+        adapter, _ = self._adapter(tmp_path, ["not-a-dict"])
+        step = _load(tmp_path, _spec_dict()).steps[0]
+        obs = adapter.observe(step)
+        assert obs.state == {"value": "not-a-dict"}
+        assert obs.frame_sha256 is not None
+
+
+class TestJourneyCliRefusals:
+    def test_observer_required_without_key_exits_2(self, tmp_path: Path, monkeypatch, capsys):
+        from dx.cli import build_parser
+
+        monkeypatch.delenv("PSOPERATOR_OBSERVER_ATTESTATION_KEY_PATH", raising=False)
+        data = _spec_dict()
+        data["target"]["observer_attestation"] = "required"
+        spec_path = _load(tmp_path, data).path
+        args = build_parser().parse_args([
+            "verify-gui", "--journey", str(spec_path), "--json"
+        ])
+        with pytest.raises(SystemExit) as exc:
+            args.func(args)
+        assert exc.value.code == EXIT_NO_VERDICT
+        assert "PSOPERATOR_OBSERVER_ATTESTATION_KEY_PATH" in capsys.readouterr().out
+
+    def test_invalid_spec_exits_2_without_writing_bundle(self, tmp_path: Path, capsys):
+        from dx.cli import build_parser
+
+        bad = tmp_path / "bad.yaml"
+        bad.write_text("version: 2\nsteps: []\n")
+        args = build_parser().parse_args([
+            "verify-gui", "--journey", str(bad), "--evidence-dir", str(tmp_path / "ev"), "--json"
+        ])
+        with pytest.raises(SystemExit) as exc:
+            args.func(args)
+        assert exc.value.code == EXIT_NO_VERDICT
+        assert not (tmp_path / "ev").exists()
+
+
+class TestPsoperatorAdapterTimeout:
+    def test_real_subprocess_timeout_on_mutating_act_is_outcome_unknown(self, tmp_path: Path):
+        import sys
+
+        from dx.journey_runner import PsoperatorAdapter
+
+        fake = tmp_path / "fake-psoperator"
+        fake.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys, time\n"
+            "if 'act' in sys.argv[-1]: time.sleep(5)\n"
+            "print(json.dumps({'state': {'frame_id': 1}, 'observer': {'frame_hash': 'a' * 64}}))\n"
+        )
+        fake.chmod(0o755)
+        data = _spec_dict()
+        data["target"] = {"surface": "windows_uia"}
+        data["steps"] = [
+            {"id": "save", "action": {"kind": "click_uia", "target_element_id": "btn-save"}, "risk": "T1"}
+        ]
+        spec = _load(tmp_path, data)
+        adapter = PsoperatorAdapter(str(fake), timeout_s=0.2)
+        result = run_journey(spec, adapter)
+        assert result.verdict is StepOutcome.OUTCOME_UNKNOWN
+        assert result.exit_code == EXIT_OUTCOME_UNKNOWN
+
+    def test_real_subprocess_invalid_json_on_mutating_act_is_outcome_unknown(self, tmp_path: Path):
+        import sys
+
+        from dx.journey_runner import PsoperatorAdapter
+
+        fake = tmp_path / "fake-psoperator-badjson"
+        fake.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "if 'act' in sys.argv[-1]: print('not json')\n"
+            "else: print(json.dumps({'state': {'frame_id': 1}, 'observer': {'frame_hash': 'a' * 64}}))\n"
+        )
+        fake.chmod(0o755)
+        data = _spec_dict()
+        data["target"] = {"surface": "windows_uia"}
+        data["steps"] = [
+            {"id": "save", "action": {"kind": "click_uia", "target_element_id": "btn-save"}, "risk": "T1"}
+        ]
+        result = run_journey(_load(tmp_path, data), PsoperatorAdapter(str(fake), timeout_s=2.0))
+        assert result.verdict is StepOutcome.OUTCOME_UNKNOWN
+        assert result.exit_code == EXIT_OUTCOME_UNKNOWN

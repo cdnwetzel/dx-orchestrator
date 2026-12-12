@@ -29,6 +29,7 @@ Writing a second EXECUTED, or writing one for a task already SIGNED or MERGED,
 would rewrite history rather than extend it. Both are refused; RL-009 says a
 correction is an appended CORRECTION row naming the one it corrects.
 """
+
 from __future__ import annotations
 
 import datetime
@@ -55,7 +56,9 @@ class ExecutedError(Exception):
 def _git(scope: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", "-C", str(scope), *args],
-        capture_output=True, text=True, timeout=60,
+        capture_output=True,
+        text=True,
+        timeout=60,
     )
 
 
@@ -67,7 +70,11 @@ PROVENANCE_KEYS = ("run", "model", "pxx", "identity")
 
 
 def record_executed(
-    ledger: Path, scope: Path, task_id: str, *, sha: str | None = None,
+    ledger: Path,
+    scope: Path,
+    task_id: str,
+    *,
+    sha: str | None = None,
     provenance: dict[str, str] | None = None,
 ) -> str:
     """Append EXECUTED for ``task_id``. Returns the recorded commit.
@@ -100,14 +107,19 @@ def record_executed(
     # a terminal row is not re-executed. A re-admitted task (INCOMPLETE then
     # ADMITTED again) may be — the new admission has no candidate yet.
     closed = (
-        "EXECUTED" if state.execution_recorded else
-        "SIGNED" if state.signed else
-        state.action if state.terminal else ""
+        "EXECUTED"
+        if state.execution_recorded
+        else "SIGNED"
+        if state.signed
+        else state.action
+        if state.terminal
+        else ""
     )
     if closed:
         raise ExecutedError(
             f"{task_id} already has {closed} — appending a second would "
-            f"rewrite history. RL-009: append a CORRECTION naming that row.")
+            f"rewrite history. RL-009: append a CORRECTION naming that row."
+        )
 
     author = next((r.get("author_human") for r in rows if r.get("author_human")), "")
     seat = next((r.get("author_seat") for r in rows if r.get("author_seat")), "")
@@ -124,25 +136,30 @@ def record_executed(
         head = rev.stdout.strip() if rev.returncode == 0 else ""
     if not _SHA_RE.match(head):
         raise ExecutedError(
-            f"{scope} has no HEAD to record" if not head
-            else f"{head!r} is not a commit sha")
+            f"{scope} has no HEAD to record" if not head else f"{head!r} is not a commit sha"
+        )
     stat = _git(scope, "show", "--stat", "--format=", head).stdout.strip()
     files = [ln.split("|")[0].strip() for ln in stat.splitlines() if "|" in ln]
     subject = _git(scope, "log", "-1", "--format=%s", head).stdout.strip()
 
-    append_row(ledger, {
-        "ts": datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "task_id": task_id,
-        "author_seat": seat,
-        "author_human": author,
-        "reviewer_seat": None,
-        "action": "EXECUTED",
-        "sha": head,
-        "evidence": (f"mode=DX_RUN scope={scope.name} commit={head[:12]} "
-                     f"files={len(files)} changed={','.join(files[:8])} "
-                     f'subject="{subject[:90]}"' + prov_tail),
-        "prev_hash": read_head(ledger / "ledger.jsonl"),
-    })
+    append_row(
+        ledger,
+        {
+            "ts": datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "task_id": task_id,
+            "author_seat": seat,
+            "author_human": author,
+            "reviewer_seat": None,
+            "action": "EXECUTED",
+            "sha": head,
+            "evidence": (
+                f"mode=DX_RUN scope={scope.name} commit={head[:12]} "
+                f"files={len(files)} changed={','.join(files[:8])} "
+                f'subject="{subject[:90]}"' + prov_tail
+            ),
+            "prev_hash": read_head(ledger / "ledger.jsonl"),
+        },
+    )
 
     qf = ledger / "queue" / f"{task_id}.json"
     if qf.is_file():
@@ -160,14 +177,18 @@ def record_executed(
             # A queue that could not be updated is worth saying out loud and is
             # not worth discarding a written ledger row over.
             raise ExecutedError(
-                f"EXECUTED was recorded, but {qf.name} could not be updated: "
-                f"{exc}") from exc
+                f"EXECUTED was recorded, but {qf.name} could not be updated: {exc}"
+            ) from exc
     return head[:12]
 
 
 def record_control_plane_redline(
-    ledger: Path, task_id: str, sha: str, touched: list[str] | tuple[str, ...],
-    *, by: str,
+    ledger: Path,
+    task_id: str,
+    sha: str,
+    touched: list[str] | tuple[str, ...],
+    *,
+    by: str,
 ) -> str:
     """Append the REDLINE row a control-plane contact earns (charter Decision
     0020 §3, RL-008): the candidate is not signable, and humans change those
@@ -187,20 +208,99 @@ def record_control_plane_redline(
     # convention the gate's EVIDENCE rows already follow. A REDLINE row that
     # carried the task's author read, on every review surface, as "Chris sent
     # this back" (T-0071, 2026-09-30); ``by`` says who, and here that is dx.
-    return append_row(ledger, {
-        "ts": datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "task_id": task_id,
-        "author_seat": None,
-        "author_human": None,
-        "reviewer_seat": None,
-        "action": "REDLINE",
-        "sha": sha,
-        "evidence": (f"{by} approval_tier=control-plane: candidate touches "
-                     f"control-plane path(s) {', '.join(touched)} (RL-008); not "
-                     f"signable; humans change those paths on the record"),
-        "prev_hash": read_head(ledger / "ledger.jsonl"),
-    })
+    return append_row(
+        ledger,
+        {
+            "ts": datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "task_id": task_id,
+            "author_seat": None,
+            "author_human": None,
+            "reviewer_seat": None,
+            "action": "REDLINE",
+            "sha": sha,
+            "evidence": (
+                f"{by} approval_tier=control-plane: candidate touches "
+                f"control-plane path(s) {', '.join(touched)} (RL-008); not "
+                f"signable; humans change those paths on the record"
+            ),
+            "prev_hash": read_head(ledger / "ledger.jsonl"),
+        },
+    )
 
 
-__all__ = ["CLOSED_ACTIONS", "PROVENANCE_KEYS", "ExecutedError",
-           "record_control_plane_redline", "record_executed"]
+def record_incomplete(
+    ledger: Path,
+    task_id: str,
+    *,
+    exit_code: int,
+    elapsed_s: float,
+    diff_lines: int,
+    reason: str,
+) -> str:
+    """D-29: append ``INCOMPLETE`` on a failed or zero-diff run.
+
+    Without this, a failed run or an exit-0 run that changed nothing left the
+    task sitting on ``ADMITTED`` forever, indistinguishable from work in
+    progress. A later ``ADMITTED`` re-opens the task for rework.
+    """
+    if exit_code < 0 or elapsed_s < 0 or diff_lines < 0:
+        raise ExecutedError("exit_code, elapsed_s and diff_lines must be non-negative")
+    clean_reason = "_".join(reason.split()) or "unspecified"
+    try:
+        rows = task_rows(ledger, task_id)
+    except LedgerStateError as exc:
+        raise ExecutedError(str(exc)) from exc
+    if not rows:
+        raise ExecutedError(f"{task_id} has no rows — nothing to record against")
+
+    state = current_state(rows, task_id)
+    if state.execution_recorded or state.signed or state.terminal or state.action == "INCOMPLETE":
+        raise ExecutedError(
+            f"{task_id} is already {state.action} — appending INCOMPLETE would "
+            f"rewrite history. RL-009: re-admit the task first."
+        )
+
+    author = next((r.get("author_human") for r in rows if r.get("author_human")), "")
+    seat = next((r.get("author_seat") for r in rows if r.get("author_seat")), "")
+    if not author or not seat:
+        raise ExecutedError(f"{task_id} does not name an author and a seat")
+
+    new_head = append_row(
+        ledger,
+        {
+            "ts": datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "task_id": task_id,
+            "author_seat": seat,
+            "author_human": author,
+            "reviewer_seat": None,
+            "action": "INCOMPLETE",
+            "sha": "",
+            "evidence": (
+                f"mode=DX_RUN exit_code={exit_code} elapsed_s={elapsed_s:.1f} "
+                f"diff_lines={diff_lines} reason={clean_reason}"
+            ),
+            "prev_hash": read_head(ledger / "ledger.jsonl"),
+        },
+    )
+
+    qf = ledger / "queue" / f"{task_id}.json"
+    if qf.is_file():
+        try:
+            q = json.loads(qf.read_text())
+            q["state"] = "INCOMPLETE"
+            qf.write_text(json.dumps(q, indent=2, sort_keys=True) + "\n")
+        except (OSError, ValueError) as exc:
+            raise ExecutedError(
+                f"INCOMPLETE was recorded, but {qf.name} could not be updated: {exc}"
+            ) from exc
+    return new_head[:12]
+
+
+__all__ = [
+    "CLOSED_ACTIONS",
+    "PROVENANCE_KEYS",
+    "ExecutedError",
+    "record_control_plane_redline",
+    "record_executed",
+    "record_incomplete",
+]

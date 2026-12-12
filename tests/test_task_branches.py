@@ -337,8 +337,8 @@ class TestRun:
         assert _tags(pilot) == ["candidate/T-BR"]
         assert not (pilot / "CODEOWNERS").exists(), "the checkout shows the base, not the candidate"
 
-    def test_3_failed_run_restores_and_records_nothing(self, pilot, ledger, base, stub, tmp_path,
-                                                        monkeypatch, capsys):
+    def test_3_failed_run_restores_and_records_incomplete(self, pilot, ledger, base, stub, tmp_path,
+                                                          monkeypatch, capsys):
         _manifest(tmp_path, monkeypatch, BRANCH_ON)
         monkeypatch.setenv("STUB_PXX_ACTION", "fail-reset")
         ev = tmp_path / "ev"
@@ -346,7 +346,7 @@ class TestRun:
         assert _git(pilot, "rev-parse", "main") == base
         assert _git(pilot, "symbolic-ref", "--short", "HEAD") == "main"
         assert _git(pilot, "status", "--porcelain") == ""
-        assert _actions(ledger) == ["ADMITTED"]
+        assert _actions(ledger) == ["ADMITTED", "INCOMPLETE"]
         assert "task/T-BR" not in _branches(pilot) and _tags(pilot) == []
         _, branch = _bundle(ev)
         assert branch["restored"] is True and branch["candidate_tag"] is None
@@ -373,7 +373,7 @@ class TestRun:
         assert branch["restored"] is False
         check = manifest["checks"]["safety_net_restored"]
         assert check["ok"] is False and reason in check["detail"]
-        assert _actions(ledger) == ["ADMITTED"]
+        assert _actions(ledger) == ["ADMITTED", "INCOMPLETE"]
 
     def test_3d_a_partial_restore_is_not_salvaged_over_a_parked_stash(
             self, pilot, ledger, base, stub, runs, tmp_path, monkeypatch, capsys):
@@ -422,7 +422,7 @@ class TestRun:
         manifest, _branch = _bundle(ev)
         check = manifest["checks"]["committed"]
         assert check["ok"] is False and "secrets" in check["detail"]
-        assert _actions(ledger) == ["ADMITTED"]
+        assert _actions(ledger) == ["ADMITTED", "INCOMPLETE"]
 
     def test_3b_a_commit_before_a_failed_exit_is_pinned_not_orphaned(
             self, pilot, ledger, stub, tmp_path, monkeypatch):
@@ -432,7 +432,7 @@ class TestRun:
         monkeypatch.setenv("STUB_PXX_ACTION", "fail-commit")
         assert _run_task(pilot, tmp_path / "ev") == 3
         assert _tags(pilot) == ["candidate/T-BR"]
-        assert _actions(ledger) == ["ADMITTED"], "a failed run records no EXECUTED"
+        assert _actions(ledger) == ["ADMITTED", "INCOMPLETE"], "a failed run records INCOMPLETE, not EXECUTED"
         assert _git(pilot, "symbolic-ref", "--short", "HEAD") == "main"
         assert "task/T-BR" not in _branches(pilot)
 
@@ -490,7 +490,7 @@ class TestRun:
         manifest, branch = _bundle(ev)
         assert branch["restored"] is False and "uncommitted" in branch["parked"]
         assert manifest["checks"]["base_branch_restored"]["ok"] is False
-        assert _actions(ledger) == ["ADMITTED"], "nothing committed, so no candidate"
+        assert _actions(ledger) == ["ADMITTED", "INCOMPLETE"], "nothing committed, so INCOMPLETE not EXECUTED"
         # a second run (another task) is refused by the preflight: case 8
         monkeypatch.delenv("STUB_PXX_ACTION")
         assert _run_task(pilot, ev, task="T-NEXT") == 1
@@ -530,7 +530,7 @@ class TestRun:
         err = capsys.readouterr().err
         assert "pxx committed nothing" in err and "seed commit" in err
         assert "could not be tagged" not in err
-        assert _actions(ledger) == ["ADMITTED"] and _tags(pilot) == []
+        assert _actions(ledger) == ["ADMITTED", "INCOMPLETE"] and _tags(pilot) == []
         assert _git(pilot, "symbolic-ref", "--short", "HEAD") == "main"
         assert "task/T-BR" not in _branches(pilot)
 
@@ -603,7 +603,7 @@ class TestRun:
         assert _run_task(pilot, ev) == 4
         err = capsys.readouterr().err
         assert "could not be tagged" in err and "task/T-BR" in err
-        assert _actions(ledger) == ["ADMITTED"]
+        assert _actions(ledger) == ["ADMITTED", "INCOMPLETE"]
         assert "task/T-BR" in _branches(pilot) and _tags(pilot) == []
         assert _git(pilot, "symbolic-ref", "--short", "HEAD") == "task/T-BR"
         manifest, branch = _bundle(ev)

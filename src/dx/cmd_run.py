@@ -32,7 +32,12 @@ from .config_loader import (
     get_route_for_role,
 )
 from .evidence import Check, EvidenceError, RoleTaskBundle, write_bundle
-from .executed import ExecutedError, record_control_plane_redline, record_executed
+from .executed import (
+    ExecutedError,
+    record_control_plane_redline,
+    record_executed,
+    record_incomplete,
+)
 from .ledger_utils import LedgerError, get_task_queue
 from .ledger_writer import LedgerWriteError
 from .psoperator_client import PSOperatorClient
@@ -104,7 +109,8 @@ def _reviewer_route(scope: Path, env: dict[str, str]) -> dict[str, str | None] |
 
 
 def _reviewer_route_why(
-    scope: Path, env: dict[str, str],
+    scope: Path,
+    env: dict[str, str],
 ) -> tuple[dict[str, str | None] | None, str | None]:
     """The reviewer pxx WOULD resolve for a run in ``scope`` under ``env`` —
     `Settings.effective_review_model` from pxx's own `load_settings`, read the
@@ -149,8 +155,10 @@ def _review_flags(review: ReviewConfig | None) -> tuple[list[str], ReviewRequest
     place the choice lives. The request object is what the bundle records as
     "what dx sent", built from the same decision."""
     if review is not None and review.enabled:
-        return (["--review", "--review-mode", review.mode],
-                ReviewRequest(requested=True, mode=review.mode))
+        return (
+            ["--review", "--review-mode", review.mode],
+            ReviewRequest(requested=True, mode=review.mode),
+        )
     why = "manifest review: off" if review is not None else "no review section"
     return ["--no-review"], ReviewRequest(requested=False, why_not=why)
 
@@ -215,8 +223,9 @@ def _emit_evidence(
     checks: dict[str, Check] = {
         "role_card_valid": Check(ok=True, detail=f"fit={card_fit}"),
         "routing_resolved": Check(ok=bool(endpoint), path="artifacts/routing.json"),
-        "pxx_exit_zero": Check(ok=returncode == 0, path="artifacts/command.txt",
-                               detail=f"exit={returncode}"),
+        "pxx_exit_zero": Check(
+            ok=returncode == 0, path="artifacts/command.txt", detail=f"exit={returncode}"
+        ),
     }
     if diff is not None:
         artifacts["changes.patch"] = diff
@@ -237,8 +246,7 @@ def _emit_evidence(
             ok=bool(diff.strip()) or bool((status or "").strip()),
             path="artifacts/git-status.txt",
             detail=(
-                f"{len(diff.splitlines())} tracked diff lines, "
-                f"{len(untracked)} untracked path(s)"
+                f"{len(diff.splitlines())} tracked diff lines, {len(untracked)} untracked path(s)"
             ),
         )
     else:
@@ -252,18 +260,31 @@ def _emit_evidence(
     # the mode with --task-branch. `base_branch_restored` is the check a
     # person reads first: not ok means the pilot is parked on the task branch
     # and no new run can be admitted until someone returns it.
-    artifacts["branch.json"] = json.dumps(
-        branch.as_json() if branch is not None else {"mode": "inline"},
-        indent=2, sort_keys=True) + "\n"
+    artifacts["branch.json"] = (
+        json.dumps(
+            branch.as_json() if branch is not None else {"mode": "inline"}, indent=2, sort_keys=True
+        )
+        + "\n"
+    )
     if branch is not None:
         checks["candidate_tagged"] = Check(
-            ok=branch.candidate_tag is not None, path="artifacts/branch.json",
-            detail=(f"{branch.candidate_tag} -> {str(branch.head_after)[:12]}"
-                    if branch.candidate_tag else "no commit to pin"))
+            ok=branch.candidate_tag is not None,
+            path="artifacts/branch.json",
+            detail=(
+                f"{branch.candidate_tag} -> {str(branch.head_after)[:12]}"
+                if branch.candidate_tag
+                else "no commit to pin"
+            ),
+        )
         checks["base_branch_restored"] = Check(
-            ok=branch.restored, path="artifacts/branch.json",
-            detail=(f"back on {branch.base_branch}; {branch.branch} deleted"
-                    if branch.restored else f"parked on {branch.branch}: {branch.parked}"))
+            ok=branch.restored,
+            path="artifacts/branch.json",
+            detail=(
+                f"back on {branch.base_branch}; {branch.branch} deleted"
+                if branch.restored
+                else f"parked on {branch.branch}: {branch.parked}"
+            ),
+        )
 
     # The executor's own test record, read from pxx's run directory. A bundle
     # whose only test fact was "the model said so" is what let T-0046 reach
@@ -279,13 +300,20 @@ def _emit_evidence(
     net = settle.get("safety_net")
     if net is not None:
         checks["safety_net_restored"] = Check(
-            ok=net["restored"], path="artifacts/pxx-settle.json",
-            detail=("restored" if net["restored"]
-                    else f"not restored: {net['reason'] or 'no reason recorded'}"))
+            ok=net["restored"],
+            path="artifacts/pxx-settle.json",
+            detail=(
+                "restored"
+                if net["restored"]
+                else f"not restored: {net['reason'] or 'no reason recorded'}"
+            ),
+        )
     if "commit_skipped" in settle:
         checks["committed"] = Check(
-            ok=False, path="artifacts/pxx-settle.json",
-            detail=f"pxx committed nothing: {settle['commit_skipped']}")
+            ok=False,
+            path="artifacts/pxx-settle.json",
+            detail=f"pxx committed nothing: {settle['commit_skipped']}",
+        )
     if seed is not None:
         # The seed commit is inside source_head..HEAD, so changes.patch already
         # shows its lines; the check names where they came from.
@@ -294,9 +322,10 @@ def _emit_evidence(
         except OSError:
             pass
         checks["seeded_from"] = Check(
-            ok=True, path="artifacts/seed.patch",
+            ok=True,
+            path="artifacts/seed.patch",
             detail=f"{args.seed_from} -> commit {seed.sha[:12]}, unverified"
-                   + (f"; left as found: {', '.join(seed.excluded)}" if seed.excluded else ""),
+            + (f"; left as found: {', '.join(seed.excluded)}" if seed.excluded else ""),
         )
     checks["tests_recorded"] = Check(
         ok=facts.tests is not None,
@@ -304,7 +333,8 @@ def _emit_evidence(
         detail=(
             f"pxx ran the test command {facts.tests['runs']}x, "
             f"last: {'passed' if facts.tests['passed'] else str(facts.tests['failing']) + ' failing'}"
-            if facts.tests is not None else "no test gate in the run record"
+            if facts.tests is not None
+            else "no test gate in the run record"
         ),
     )
 
@@ -317,11 +347,15 @@ def _emit_evidence(
         ran = bool(facts.review.get("ran"))
         checks["review_recorded"] = Check(
             ok=(not requested) or ran,
-            path=("artifacts/pxx-review-gates.jsonl"
-                  if "pxx-review-gates.jsonl" in facts.artifacts else None),
+            path=(
+                "artifacts/pxx-review-gates.jsonl"
+                if "pxx-review-gates.jsonl" in facts.artifacts
+                else None
+            ),
             detail=(
                 f"reviewer ran {facts.review.get('runs')}x, last verdict "
-                f"{facts.review.get('verdict')}" if ran
+                f"{facts.review.get('verdict')}"
+                if ran
                 else str(facts.review.get("why"))
             ),
         )
@@ -341,6 +375,46 @@ def _emit_evidence(
     return write_bundle(bundle, _evidence_root(args)), produced
 
 
+def _record_incomplete_safe(
+    args: argparse.Namespace,
+    *,
+    exit_code: int,
+    started_at: float,
+    snapshot: tuple[str | None, str | None],
+    reason: str,
+) -> None:
+    """D-29: record a terminal INCOMPLETE row for failed or empty runs.
+
+    Runs even under ``--no-evidence`` (which skips only bundle emission).
+    Loud on failure and never fatal to the run's own exit code: a ledger
+    bookkeeping problem must not mask a task failure or discard work.
+    """
+    from .ledger_writer import LedgerWriteError
+
+    diff_lines = len((snapshot[0] or "").splitlines())
+    elapsed_s = max(0.0, time.time() - started_at)
+    try:
+        recorded = record_incomplete(
+            get_ledger_repo_path(),
+            args.task_id,
+            exit_code=exit_code,
+            elapsed_s=elapsed_s,
+            diff_lines=diff_lines,
+            reason=reason,
+        )
+        print(
+            f"📒 Ledger: INCOMPLETE {args.task_id} (exit={exit_code}, "
+            f"{elapsed_s:.1f}s, {diff_lines} diff lines, {reason}) @ {recorded}",
+            flush=True,
+        )
+    except (ExecutedError, LedgerWriteError, ConfigError, OSError, ValueError) as exc:
+        print(
+            f"⚠️  Could not record INCOMPLETE for {args.task_id}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
 def _redline_if_control_plane(task_id: str, scope: Path, candidate: str) -> None:
     """Decision 0020 §3: a candidate whose chain diff touches a control-plane
     path is not signable and gets a REDLINE row — here, the moment EXECUTED
@@ -350,31 +424,31 @@ def _redline_if_control_plane(task_id: str, scope: Path, candidate: str) -> None
     made two-human at the gate."""
     try:
         cfg = get_approval_config()
-        declaration = (
-            load_declaration(cfg.declaration, cfg.role, cfg.ai_root) if cfg else None
-        )
+        declaration = load_declaration(cfg.declaration, cfg.role, cfg.ai_root) if cfg else None
         ledger = get_ledger_repo_path()
         root_base, _chain = chain_root_base(task_id, ledger)
         changed = chain_changed_paths(scope, root_base, candidate)
         decision = decide(scope, changed, declaration)
     except (ConfigError, DeclarationError, OSError) as exc:
-        print(f"⚠️  approval tier not decided for {task_id}: {exc}",
-              file=sys.stderr, flush=True)
+        print(f"⚠️  approval tier not decided for {task_id}: {exc}", file=sys.stderr, flush=True)
         return
     if decision.tier != CONTROL_PLANE:
         return
     try:
         head = record_control_plane_redline(
-            ledger, task_id, candidate, decision.touched, by="dx.run")
+            ledger, task_id, candidate, decision.touched, by="dx.run"
+        )
         print(
             f"🛑 REDLINE {task_id}: the candidate touches control-plane path(s) "
             f"{', '.join(decision.touched)} (RL-008) and is not signable. "
             f"Head: {head[:16]}…",
-            file=sys.stderr, flush=True,
+            file=sys.stderr,
+            flush=True,
         )
     except (ExecutedError, LedgerWriteError) as exc:
-        print(f"⚠️  could not append the REDLINE row for {task_id}: {exc}",
-              file=sys.stderr, flush=True)
+        print(
+            f"⚠️  could not append the REDLINE row for {task_id}: {exc}", file=sys.stderr, flush=True
+        )
 
 
 def _provenance(route: object, run_started_at: float | None) -> dict[str, str]:
@@ -406,14 +480,13 @@ def _resolve_pxx() -> str | None:
         return str(venv_candidate)
     return shutil.which("pxx")
 
+
 def register_run_subcommand(subparsers: SubParsers) -> None:
     parser = subparsers.add_parser(
         "run", help="Dispatch a task with role injection and hardware routing"
     )
     parser.add_argument("task_id", help="Task ID (e.g., T-001)")
-    parser.add_argument(
-        "--required_role", default="backend-engineer", help="Role slug"
-    )
+    parser.add_argument("--required_role", default="backend-engineer", help="Role slug")
     parser.add_argument("--scope", default=".", help="Path scope for edits")
     parser.add_argument(
         "--no-evidence",
@@ -515,7 +588,8 @@ def _recorded_base(task_id: str) -> str:
     if not _SHA_RE.match(base):
         raise BranchError(
             f"the queue file for {task_id} names no base_sha (found {base!r}); "
-            f"a branch-mode run needs the base recorded at admission")
+            f"a branch-mode run needs the base recorded at admission"
+        )
     return base
 
 
@@ -531,8 +605,11 @@ def _note_queue_branch(task_id: str, run: BranchRun) -> None:
         q["candidate_tag"] = run.candidate_tag
         qf.write_text(json.dumps(q, indent=2, sort_keys=True) + "\n")
     except (OSError, ValueError, ConfigError) as exc:
-        print(f"⚠️  queue file for {task_id} not updated with the branch facts: {exc}",
-              file=sys.stderr, flush=True)
+        print(
+            f"⚠️  queue file for {task_id} not updated with the branch facts: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
 
 
 def cmd_run(args: argparse.Namespace) -> None:
@@ -606,8 +683,7 @@ def cmd_run(args: argparse.Namespace) -> None:
     if not card_ok:
         if not args.force:
             print(
-                f"ERROR: role card '{card.slug}' fails validation and cannot "
-                f"govern a task:",
+                f"ERROR: role card '{card.slug}' fails validation and cannot govern a task:",
                 file=sys.stderr,
             )
             for error in card_errors:
@@ -675,8 +751,7 @@ def cmd_run(args: argparse.Namespace) -> None:
     pxx_bin = _resolve_pxx()
     if pxx_bin is None:
         print(
-            "ERROR: pxx not found. Install with `pip install pxx-orchestrator` "
-            "in this venv.",
+            "ERROR: pxx not found. Install with `pip install pxx-orchestrator` in this venv.",
             file=sys.stderr,
         )
         sys.exit(EXIT_ERROR)
@@ -700,8 +775,14 @@ def cmd_run(args: argparse.Namespace) -> None:
     # when the manifest's `review:` section says so, `--no-review` otherwise,
     # so pxx's own default never decides (see _review_flags).
     cmd = [
-        pxx_bin, "loop", "--scope", args.scope, "--message", enhanced_prompt,
-        "--sandbox", *review_flags,
+        pxx_bin,
+        "loop",
+        "--scope",
+        args.scope,
+        "--message",
+        enhanced_prompt,
+        "--sandbox",
+        *review_flags,
     ]
     if not args.no_commit:
         cmd.append("--commit")
@@ -717,14 +798,22 @@ def cmd_run(args: argparse.Namespace) -> None:
         print(f"  PXX_MODEL:     {route.model or '(unset, pxx default)'}")
         print(f"  PXX_PROVIDER:  {route.provider or '(unset, pxx default: ollama)'}")
         print(f"  pxx:           {pxx_bin}")
-        print(f"  reviewer leg:  {' '.join(review_flags)}"
-              + (f" ({review_request.why_not})" if review_request.why_not else ""))
-        print("  branch mode:   "
-              + (f"on — {branches.branch_for(args.task_id)} from {branches.base}"
-                 if branches is not None and branch_mode
-                 else "off (inline; pxx commits on the checked-out branch)"))
-        print(f"  command:       {pxx_bin} loop --scope {args.scope} --sandbox "
-              f"{' '.join(review_flags)} [--commit] <prompt>")
+        print(
+            f"  reviewer leg:  {' '.join(review_flags)}"
+            + (f" ({review_request.why_not})" if review_request.why_not else "")
+        )
+        print(
+            "  branch mode:   "
+            + (
+                f"on — {branches.branch_for(args.task_id)} from {branches.base}"
+                if branches is not None and branch_mode
+                else "off (inline; pxx commits on the checked-out branch)"
+            )
+        )
+        print(
+            f"  command:       {pxx_bin} loop --scope {args.scope} --sandbox "
+            f"{' '.join(review_flags)} [--commit] <prompt>"
+        )
         return
 
     # Flushed before handing stdout to the subprocess. pxx writes straight to
@@ -749,13 +838,17 @@ def cmd_run(args: argparse.Namespace) -> None:
             base_sha = _recorded_base(args.task_id)
             branch = create_task_branch(scope_path, branches, args.task_id, base_sha)
         except BranchError as exc:
-            print(f"❌ task branch refused for {args.task_id}: {exc}",
-                  file=sys.stderr, flush=True)
+            print(f"❌ task branch refused for {args.task_id}: {exc}", file=sys.stderr, flush=True)
             sys.exit(EXIT_ERROR)
-        run = BranchRun(base_branch=branches.base, base_sha=base_sha, branch=branch,
-                        asserted=bool(args.task_branch))
-        print(f"🌿 {args.task_id} on {branch} at {base_sha[:12]} (base {branches.base})",
-              flush=True)
+        run = BranchRun(
+            base_branch=branches.base,
+            base_sha=base_sha,
+            branch=branch,
+            asserted=bool(args.task_branch),
+        )
+        print(
+            f"🌿 {args.task_id} on {branch} at {base_sha[:12]} (base {branches.base})", flush=True
+        )
     # Captured before the run so the bundle's source_head is the base the diff
     # is taken against, not whatever pxx committed.
     source_head = (
@@ -774,8 +867,10 @@ def cmd_run(args: argparse.Namespace) -> None:
             sys.exit(EXIT_ERROR)
         try:
             seed = seed_from_patch(
-                scope_path, Path(args.seed_patch),
-                task_id=args.task_id, from_task=args.seed_from,
+                scope_path,
+                Path(args.seed_patch),
+                task_id=args.task_id,
+                from_task=args.seed_from,
                 run_id=Path(args.seed_patch).parent.parent.name,
             )
         except SeedError as exc:
@@ -799,8 +894,7 @@ def cmd_run(args: argparse.Namespace) -> None:
     # leaves HEAD here committed nothing, and its branch holds nothing that
     # is not reproducible — so it is deleted on return.
     pre_run_head = (
-        ((_git(args.scope, "rev-parse", "HEAD") or "").strip() or None)
-        if run is not None else None
+        ((_git(args.scope, "rev-parse", "HEAD") or "").strip() or None) if run is not None else None
     )
     # Noted BEFORE the run so a discarded run's artifact can be found again by
     # mtime. pxx resets the scope to its pxx-pre tag on a non-COMPLETED
@@ -809,9 +903,7 @@ def cmd_run(args: argparse.Namespace) -> None:
     run_started_at = time.time()
     # The reviewer pxx will resolve for this run, read before the run under
     # the run's own environment: a launch-time claim for routing.json.
-    reviewer_configured = (
-        None if args.no_evidence else _reviewer_route(scope_path, env)
-    )
+    reviewer_configured = None if args.no_evidence else _reviewer_route(scope_path, env)
     # unbounded: this is the model doing the work. A large refactor on a slow
     # local endpoint legitimately runs for minutes, and cutting it off at an
     # arbitrary deadline would destroy in-flight edits. Ctrl-C is the control.
@@ -825,8 +917,7 @@ def cmd_run(args: argparse.Namespace) -> None:
     )
     produced_changes = bool((snapshot[0] or "").strip()) or bool((snapshot[1] or "").strip())
     head_after = (
-        ((_git(args.scope, "rev-parse", "HEAD") or "").strip() or None)
-        if reads_git else None
+        ((_git(args.scope, "rev-parse", "HEAD") or "").strip() or None) if reads_git else None
     )
 
     # pxx's own account of the end of the run (best-effort, never fatal).
@@ -839,16 +930,26 @@ def cmd_run(args: argparse.Namespace) -> None:
         if net["reason"] == "stash_not_restored":
             # pxx resets only to a tag; a stash-only net (tagging failed) is
             # never reset, so then the run's work is still in the tree.
-            done = ("reset the tree" if net["tag"]
-                    else "had no tag to reset to, so the tree is as the run left it,")
-            print(f"⚠️  pxx {done} but could not pop its stash "
-                  f"(stash_not_restored): your pre-run changes are still in "
-                  f"`git stash list`.", file=sys.stderr, flush=True)
+            done = (
+                "reset the tree"
+                if net["tag"]
+                else "had no tag to reset to, so the tree is as the run left it,"
+            )
+            print(
+                f"⚠️  pxx {done} but could not pop its stash "
+                f"(stash_not_restored): your pre-run changes are still in "
+                f"`git stash list`.",
+                file=sys.stderr,
+                flush=True,
+            )
         else:
-            print(f"⚠️  pxx did not restore its safety net "
-                  f"({net['reason'] or 'no reason recorded'}): the tree is as the run "
-                  f"left it" + (f"; the start is tagged {net['tag']}" if net["tag"] else "")
-                  + ".", file=sys.stderr, flush=True)
+            print(
+                f"⚠️  pxx did not restore its safety net "
+                f"({net['reason'] or 'no reason recorded'}): the tree is as the run "
+                f"left it" + (f"; the start is tagged {net['tag']}" if net["tag"] else "") + ".",
+                file=sys.stderr,
+                flush=True,
+            )
 
     if result.returncode != 0 and not produced_changes:
         # "The scope did not change" can mean the model wrote nothing, or
@@ -869,9 +970,11 @@ def cmd_run(args: argparse.Namespace) -> None:
         except Exception as exc:  # noqa: BLE001
             # Best-effort by design: a failed salvage must never turn a
             # failed run into a crashed one, or mask the real exit code.
-            print(f"   (could not check for discarded work: "
-                  f"{type(exc).__name__}: {exc})", file=sys.stderr,
-                  flush=True)
+            print(
+                f"   (could not check for discarded work: {type(exc).__name__}: {exc})",
+                file=sys.stderr,
+                flush=True,
+            )
 
     if run is not None:
         assert branches is not None
@@ -883,9 +986,19 @@ def cmd_run(args: argparse.Namespace) -> None:
     if not args.no_evidence:
         try:
             bundle_path, produced_changes = _emit_evidence(
-                args, card.fit.value, route, enhanced_prompt, cmd,
-                source_head, result.returncode, run_started_at, seed,
-                review_request, reviewer_configured, run, snapshot,
+                args,
+                card.fit.value,
+                route,
+                enhanced_prompt,
+                cmd,
+                source_head,
+                result.returncode,
+                run_started_at,
+                seed,
+                review_request,
+                reviewer_configured,
+                run,
+                snapshot,
             )
         except EvidenceError as exc:
             print(
@@ -893,6 +1006,13 @@ def cmd_run(args: argparse.Namespace) -> None:
                 f"evidence bundle could not be written: {exc}",
                 file=sys.stderr,
                 flush=True,
+            )
+            _record_incomplete_safe(
+                args,
+                exit_code=result.returncode or 1,
+                started_at=run_started_at,
+                snapshot=snapshot,
+                reason="evidence_write_failed",
             )
             _exit(run, EXIT_ERROR)
         print(f"🧾 Evidence: {bundle_path}", flush=True)
@@ -917,14 +1037,40 @@ def cmd_run(args: argparse.Namespace) -> None:
                 file=sys.stderr,
                 flush=True,
             )
+        _record_incomplete_safe(
+            args,
+            exit_code=result.returncode,
+            started_at=run_started_at,
+            snapshot=snapshot,
+            reason=(
+                "failed_after_changes" if produced_changes else f"pxx_exit_{result.returncode}"
+            ),
+        )
         _exit(run, EXIT_TASK_FAILED)
+
+    if not produced_changes:
+        _record_incomplete_safe(
+            args,
+            exit_code=0,
+            started_at=run_started_at,
+            snapshot=snapshot,
+            reason="no_evidence_bundle" if args.no_evidence else "zero_diff_success",
+        )
 
     # The run succeeded. Say so in the ledger, now, while the executor still
     # knows: ADMITTED used to be the last row a task ever got, so "work was
     # done, awaiting review" and "nothing happened" were indistinguishable.
     # Fourteen tasks sat in that ambiguity on 2026-09-21 and were classified by
     # hand afterwards, from memory and git archaeology.
-    if produced_changes and not args.no_evidence:
+    if produced_changes and args.no_evidence:
+        _record_incomplete_safe(
+            args,
+            exit_code=0,
+            started_at=run_started_at,
+            snapshot=snapshot,
+            reason="no_evidence_bundle",
+        )
+    elif produced_changes:
         # Only a commit is a candidate. Changes that exist only in the
         # worktree (--no-commit, or a commit pxx did not make) leave HEAD where
         # the run found it; recording EXECUTED then would bind the PRE-run
@@ -934,9 +1080,20 @@ def cmd_run(args: argparse.Namespace) -> None:
                 f"⚠️  Not recording EXECUTED for {args.task_id}: the scope "
                 f"changed but HEAD did not move past {str(source_head)[:12]} — "
                 f"the work is not committed, so there is no candidate to bind."
-                + (f" pxx: not committed ({settle['commit_skipped']})."
-                   if "commit_skipped" in settle else ""),
-                file=sys.stderr, flush=True,
+                + (
+                    f" pxx: not committed ({settle['commit_skipped']})."
+                    if "commit_skipped" in settle
+                    else ""
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+            _record_incomplete_safe(
+                args,
+                exit_code=0,
+                started_at=run_started_at,
+                snapshot=snapshot,
+                reason="uncommitted_changes",
             )
         elif run is not None and head_after == pre_run_head:
             # HEAD moved past source_head only by the seed commit: pxx
@@ -948,7 +1105,15 @@ def cmd_run(args: argparse.Namespace) -> None:
                 f"⚠️  Not recording EXECUTED for {args.task_id}: pxx committed "
                 f"nothing; HEAD {head_after[:12]} is the seed commit, not a "
                 f"candidate.",
-                file=sys.stderr, flush=True,
+                file=sys.stderr,
+                flush=True,
+            )
+            _record_incomplete_safe(
+                args,
+                exit_code=0,
+                started_at=run_started_at,
+                snapshot=snapshot,
+                reason="seed_only_no_candidate",
             )
         elif run is not None and run.candidate_tag is None:
             # §3.3 step 6, fail-closed: the ledger never names a sha that
@@ -957,15 +1122,27 @@ def cmd_run(args: argparse.Namespace) -> None:
                 f"⚠️  Not recording EXECUTED for {args.task_id}: the candidate "
                 f"{head_after[:12]} could not be tagged ({run.parked}); the "
                 f"commit is on {run.branch}, which is kept.",
-                file=sys.stderr, flush=True,
+                file=sys.stderr,
+                flush=True,
+            )
+            _record_incomplete_safe(
+                args,
+                exit_code=0,
+                started_at=run_started_at,
+                snapshot=snapshot,
+                reason="candidate_untagged",
             )
         else:
             try:
                 # The sha is passed, not read from the checkout: in branch mode
                 # the checkout is back on the base by now and HEAD is the base.
                 recorded = record_executed(
-                    get_ledger_repo_path(), scope_path, args.task_id,
-                    sha=head_after, provenance=_provenance(route, run_started_at))
+                    get_ledger_repo_path(),
+                    scope_path,
+                    args.task_id,
+                    sha=head_after,
+                    provenance=_provenance(route, run_started_at),
+                )
                 print(f"📒 Ledger: EXECUTED {args.task_id} @ {recorded}", flush=True)
                 _redline_if_control_plane(args.task_id, scope_path, head_after)
             except ExecutedError as exc:
@@ -973,8 +1150,11 @@ def cmd_run(args: argparse.Namespace) -> None:
                 # and failing the run here would throw away a good result over
                 # a bookkeeping problem — the same trade pxx gets wrong by
                 # resetting.
-                print(f"⚠️  Could not record EXECUTED for {args.task_id}: {exc}",
-                      file=sys.stderr, flush=True)
+                print(
+                    f"⚠️  Could not record EXECUTED for {args.task_id}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
     if args.gui:
         print("🖥️  Launching GUI via PSOperator...", flush=True)
@@ -984,9 +1164,7 @@ def cmd_run(args: argparse.Namespace) -> None:
                 "⚠️  PSOperator Observer not healthy. On the target machine, run:\n"
                 "     psoperator observer --backend mss"
             )
-        success = client.launch_gui_task(
-            task_description=args.message, real_input=args.real_input
-        )
+        success = client.launch_gui_task(task_description=args.message, real_input=args.real_input)
         if not success:
             print("❌ GUI task failed.", file=sys.stderr, flush=True)
             sys.exit(EXIT_ERROR)
@@ -1009,15 +1187,23 @@ def _leave_empty_branch(run: BranchRun | None, scope: Path, cfg: BranchesConfig 
         return
     try:
         return_to_base(scope, cfg, run.branch)
-        print(f"↩️  back on {cfg.base}; {run.branch} removed (it held nothing)",
-              file=sys.stderr, flush=True)
+        print(
+            f"↩️  back on {cfg.base}; {run.branch} removed (it held nothing)",
+            file=sys.stderr,
+            flush=True,
+        )
     except BranchError as exc:
-        print(f"⚠️  the checkout is still on {run.branch}: {exc}",
-              file=sys.stderr, flush=True)
+        print(f"⚠️  the checkout is still on {run.branch}: {exc}", file=sys.stderr, flush=True)
 
 
-def _settle_branch(run: BranchRun, scope: Path, cfg: BranchesConfig, task_id: str,
-                   head_after: str | None, pre_run_head: str | None) -> None:
+def _settle_branch(
+    run: BranchRun,
+    scope: Path,
+    cfg: BranchesConfig,
+    task_id: str,
+    head_after: str | None,
+    pre_run_head: str | None,
+) -> None:
     """§3.3 steps 6-8 after pxx returned. Pins whatever was committed, then
     returns the checkout to the base when the tree is clean, or parks it.
 
@@ -1047,9 +1233,15 @@ def _settle_branch(run: BranchRun, scope: Path, cfg: BranchesConfig, task_id: st
         try:
             return_to_base(scope, cfg, run.branch)
             run.restored = True
-            print(f"↩️  back on {cfg.base}; {run.branch} deleted"
-                  + (f" (the candidate is held by {run.candidate_tag})"
-                     if run.candidate_tag else " (it held nothing)"), flush=True)
+            print(
+                f"↩️  back on {cfg.base}; {run.branch} deleted"
+                + (
+                    f" (the candidate is held by {run.candidate_tag})"
+                    if run.candidate_tag
+                    else " (it held nothing)"
+                ),
+                flush=True,
+            )
         except BranchError as exc:
             run.parked = f"could not return to {cfg.base}: {exc}"
     if not run.restored:
@@ -1059,7 +1251,8 @@ def _settle_branch(run: BranchRun, scope: Path, cfg: BranchesConfig, task_id: st
             f"     git -C {scope} switch {cfg.base}\n"
             f"     git -C {scope} branch -D {run.branch}\n"
             f"   No new run is admitted until the checkout is back on {cfg.base}.",
-            file=sys.stderr, flush=True,
+            file=sys.stderr,
+            flush=True,
         )
 
 

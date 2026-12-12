@@ -171,9 +171,12 @@ def gui_target(require_ssh: bool = False) -> GuiTarget:
 
 
 def register_verify_subcommand(subparsers: SubParsers) -> None:
+    from .cmd_verify_journey import register_journey_arguments
+
     parser = subparsers.add_parser(
-        "verify-gui", help="Verify GUI state using a vision-language model"
+        "verify-gui", help="Verify GUI state using a VLM frame check or a multi-step journey"
     )
+    register_journey_arguments(parser)
     parser.add_argument(
         "--expected",
         default="The GUI shows the correct result.",
@@ -201,6 +204,11 @@ def register_verify_subcommand(subparsers: SubParsers) -> None:
         "--task",
         default="verify-gui",
         help="Task id the evidence bundle is filed under (default: verify-gui)",
+    )
+    parser.add_argument(
+        "--source-head",
+        type=str,
+        help="Candidate commit SHA the journey ran against (bound into the EVIDENCE row)",
     )
     parser.add_argument(
         "--no-evidence",
@@ -397,6 +405,11 @@ def _emit_gui_evidence(
 
 
 def cmd_verify(args: argparse.Namespace) -> None:
+    if getattr(args, "journey", None):
+        from .cmd_verify_journey import run_journey_command
+
+        run_journey_command(args)
+        return
     try:
         target, png_data, capture = _obtain_frame(args)
     except (GuiConfigError, FileNotFoundError, OSError, RuntimeError) as exc:

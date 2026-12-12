@@ -138,6 +138,9 @@ JOURNEY_DEFAULT_BOUNDARY: tuple[str, ...] = (
 
 MERGE_SCHEMA = "dx.merge_gate.v1"
 
+
+MERGE_SCHEMA = "dx.merge_gate.v1"
+
 #: Policy text for the merge-gate family. RL-003 is the binding gate; a GUI
 #: check, if present, is advisory (RL-007). Same standing as DEFAULT_BOUNDARY.
 MERGE_DEFAULT_BOUNDARY: tuple[str, ...] = (
@@ -972,6 +975,114 @@ def write_staged_action_bundle(
     )
 
 
+@dataclass
+class JourneyVerificationBundle:
+    """The inputs a ``dx.gui_verification.v2`` bundle is built from.
+
+    Carries the executed journey spec, its step-by-step pre/post world-state
+    proofs, and any per-step frames/state extracts as binary or text artifacts.
+    """
+
+    task_id: str
+    title: str
+    passed: bool
+    verdict: str
+    journey: dict[str, Any]
+    steps: list[dict[str, Any]] = field(default_factory=list)
+    source_head: str | None = None
+    checks: dict[str, Check] = field(default_factory=dict)
+    text_artifacts: dict[str, str] = field(default_factory=dict)
+    binary_artifacts: dict[str, bytes] = field(default_factory=dict)
+    boundary: tuple[str, ...] = JOURNEY_DEFAULT_BOUNDARY
+
+
+def _render_journey_readme(bundle: JourneyVerificationBundle, generated_utc: str) -> str:
+    j = bundle.journey
+    lines = [
+        f"# {bundle.title}",
+        "",
+        f"**Schema:** `{JOURNEY_SCHEMA}` · **Task:** `{bundle.task_id}` · "
+        f"**Generated:** {generated_utc}",
+        f"**Result:** {'PASSED' if bundle.passed else 'FAILED'}",
+        "",
+        "## Journey",
+        "",
+        f"- **Journey:** `{j.get('journey_id')}` (v{j.get('journey_version')})",
+        f"- **Spec:** `{j.get('spec_path')}` (`{str(j.get('spec_sha256', ''))[:16]}…`)",
+        f"- **Surface:** `{j.get('surface')}`",
+        f"- **Approval tier:** `{_d_or_dash(j.get('approval_tier'), 'tier')}`",
+        "",
+        "## Steps",
+        "",
+        "| # | Step | Risk | Locator | Outcome | Postconditions |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for step in bundle.steps:
+        pcs = step.get("postconditions")
+        pc_summary = (
+            f"{sum(1 for c in pcs if isinstance(c, dict) and c.get('ok'))}/{len(pcs)}"
+            if isinstance(pcs, list)
+            else "—"
+        )
+        lines.append(
+            f"| {step.get('index')} | `{step.get('id')}` | `{step.get('risk')}` | "
+            f"{step.get('locator_rung') or '—'} | `{step.get('outcome')}` | {pc_summary} |"
+        )
+    lines.append("")
+    if bundle.checks:
+        lines += ["## Checks", "", "| Check | Result | Detail |", "| --- | --- | --- |"]
+        for name, check in bundle.checks.items():
+            mark = "✅" if check.ok else "❌"
+            lines.append(f"| `{name}` | {mark} | {check.detail or '—'} |")
+        lines += [""]
+    lines += ["## Boundary — what this bundle does NOT prove", ""]
+    lines += [f"- {line}" for line in bundle.boundary]
+    lines += ["", "## Verify", "", "```sh", "sha256sum -c SHA256SUMS", "```", ""]
+    return "\n".join(lines)
+
+
+def _d_or_dash(value: Any, key: str) -> str:
+    return str(value.get(key) or "—") if isinstance(value, dict) else "—"
+
+
+def write_journey_bundle(
+    bundle: JourneyVerificationBundle, root: Path, *, now: str | None = None
+) -> Path:
+    """Write a ``dx.gui_verification.v2`` bundle and return its directory.
+
+    Same stable core, RL-011 redaction in :func:`_finalize`, and mandatory
+    boundary as the other families. Failed and refused journeys get a bundle
+    too — the reason a merge was stopped is worth as much as a pass.
+    """
+    _check_boundary(bundle.boundary)
+    generated_utc = now or _utc_now()
+    out = _prepare_out(root, bundle.task_id, generated_utc)
+    manifest: dict[str, object] = {
+        "schema": JOURNEY_SCHEMA,
+        "title": bundle.title,
+        "task_id": bundle.task_id,
+        "source_head": bundle.source_head,
+        "generated_utc": generated_utc,
+        "result": {
+            "passed": bundle.passed,
+            "verdict": bundle.verdict,
+            "steps_completed": sum(1 for s in bundle.steps if s.get("outcome") == "met"),
+            "steps_total": len(bundle.steps),
+            "outcome_unknown": any(s.get("outcome") == "outcome_unknown" for s in bundle.steps),
+        },
+        "checks": {k: v.as_json() for k, v in bundle.checks.items()},
+        "journey_verification": {**bundle.journey, "steps": bundle.steps},
+        "boundary": list(bundle.boundary),
+    }
+    return _finalize(
+        out,
+        manifest,
+        _render_journey_readme(bundle, generated_utc),
+        bundle.text_artifacts,
+        bundle.binary_artifacts,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Evidence-store location and inventory
 # ---------------------------------------------------------------------------
@@ -1007,7 +1118,11 @@ def summarize_store(root: Path) -> StoreSummary:
     read-only; a missing store summarizes as empty. A manifest that will not read
     is counted ``"unreadable"``, and one that is valid JSON but not an object (a
     list, ``null``, a string) is counted ``"malformed"`` — never raising, so a
-    single odd file cannot blank the whole inventory."""
+    single odd file cannot blank the whole inventory.
+
+    ``referenceable`` counts both families a ledger ``EVIDENCE`` row can bind
+    (``dx.merge_gate.v1`` and ``dx.gui_verification.v2``): those must not be
+    pruned while a ledger row names their digest."""
     by_family: Counter[str] = Counter()
     if root.is_dir():
         for manifest in root.glob("*/*/manifest.json"):
@@ -1022,5 +1137,5 @@ def summarize_store(root: Path) -> StoreSummary:
         root=root,
         total=sum(by_family.values()),
         by_family=MappingProxyType(dict(by_family)),
-        referenceable=by_family.get(MERGE_SCHEMA, 0),
+        referenceable=by_family.get(MERGE_SCHEMA, 0) + by_family.get(JOURNEY_SCHEMA, 0),
     )

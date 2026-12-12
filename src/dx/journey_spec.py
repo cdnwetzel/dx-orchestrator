@@ -1,0 +1,464 @@
+"""Strict loader for ``version: 2`` GUI journey specifications.
+
+A journey file is a behavioral contract: ordered steps, each with an action, a
+risk tier, and mechanical postconditions. Like ``psbrowse``'s config loader,
+unknown keys are a load error rather than a silent skip — a misspelled
+``expect_state`` must never degrade into a step that checks nothing.
+
+There are deliberately no host defaults here: a ``web_cdp`` target without an
+explicit ``base_url`` is refused at load time, before any browser or observer
+is touched.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import yaml
+
+SUPPORTED_VERSION = 2
+SURFACES = ("web_cdp", "windows_uia", "windows_fixture")
+RISK_TIERS = ("T0", "T1", "T2", "T3")
+
+_ACTION_KINDS: dict[str, frozenset[str]] = {
+    "web_cdp": frozenset({"navigate", "click", "fill_form", "press_key", "wait_for"}),
+    "windows_uia": frozenset({"click_uia", "fill_uia", "press_key", "wait_for"}),
+    "windows_fixture": frozenset(
+        {
+            "prepare_fixture_workspace",
+            "drop_download_fixture",
+            "click_uia",
+            "fill_uia",
+            "press_key",
+            "wait_for",
+        }
+    ),
+}
+_IDEMPOTENCY_MODES = frozenset({"verify_before_resubmit"})
+
+
+class JourneySpecError(ValueError):
+    """A journey file could not be loaded or failed validation."""
+
+
+@dataclass(frozen=True)
+class SettleSpec:
+    predicate: str
+    quiet_ms: int
+    timeout_s: int
+
+
+@dataclass(frozen=True)
+class VlmCheckpoint:
+    prompt: str
+    consensus: bool
+
+
+@dataclass(frozen=True)
+class IdempotencySpec:
+    mode: str
+    unique_key: str | None
+
+
+@dataclass(frozen=True)
+class JourneyTarget:
+    surface: str
+    base_url: str | None
+    viewport: tuple[int, int] | None
+    observer_attestation: str
+    options: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class JourneyStep:
+    id: str
+    action: dict[str, Any]
+    risk: str
+    preconditions: tuple[dict[str, Any], ...]
+    expect_state: dict[str, Any]
+    expect_fields: dict[str, str]
+    expect_files: tuple[str, ...]
+    expect_log_row: dict[str, Any] | None
+    expect: dict[str, Any]
+    postconditions: tuple[dict[str, Any], ...]
+    settle: SettleSpec | None
+    vlm_checkpoint: VlmCheckpoint | None
+    idempotency: IdempotencySpec | None
+
+
+@dataclass(frozen=True)
+class Budgets:
+    max_steps: int
+    step_timeout_s: int
+    vlms_max: int
+    system2_max_consecutive_failures: int
+    system2_open_ticks: int
+
+
+@dataclass(frozen=True)
+class MismatchPolicy:
+    resnapshot: bool
+    max_retries: int
+    fail_closed: bool
+
+
+@dataclass(frozen=True)
+class JourneySpec:
+    path: Path
+    journey_id: str
+    title: str
+    role_owner: str
+    require_approval_tier: str | None
+    target: JourneyTarget
+    state_script: str | None
+    steps: tuple[JourneyStep, ...]
+    budgets: Budgets
+    on_mismatch: MismatchPolicy
+    fixtures: dict[str, Any]
+    raw_text: str
+    sha256: str
+
+
+def _require_mapping(value: Any, where: str) -> dict[str, Any]:
+    if not isinstance(value, dict) or not all(isinstance(k, str) for k in value):
+        raise JourneySpecError(f"{where}: expected a mapping with string keys")
+    return value
+
+
+def _check_keys(data: dict[str, Any], allowed: frozenset[str], where: str) -> None:
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise JourneySpecError(f"{where}: unknown key(s): {', '.join(unknown)}")
+
+
+def _require_str(data: dict[str, Any], key: str, where: str, *, allow_empty: bool = False) -> str:
+    value = data.get(key)
+    if not isinstance(value, str) or (not allow_empty and not value.strip()):
+        raise JourneySpecError(f"{where}.{key}: expected a non-empty string")
+    return value
+
+
+def _require_int(
+    data: dict[str, Any], key: str, where: str, *, minimum: int, maximum: int | None = None
+) -> int:
+    value = data.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise JourneySpecError(f"{where}.{key}: expected an integer")
+    if value < minimum or (maximum is not None and value > maximum):
+        bound = f"{minimum}..{maximum}" if maximum is not None else f">= {minimum}"
+        raise JourneySpecError(f"{where}.{key}: expected {bound}, got {value}")
+    return value
+
+
+def _str_dict(value: Any, where: str) -> dict[str, str]:
+    mapping = _require_mapping(value, where)
+    out: dict[str, str] = {}
+    for k, v in mapping.items():
+        if not isinstance(v, str):
+            raise JourneySpecError(f"{where}.{k}: expected a string value")
+        out[k] = v
+    return out
+
+
+def _mapping_tuple(value: Any, where: str) -> tuple[dict[str, Any], ...]:
+    if not isinstance(value, list):
+        raise JourneySpecError(f"{where}: expected a list of mappings")
+    return tuple(_require_mapping(item, f"{where}[{i}]") for i, item in enumerate(value))
+
+
+def _str_tuple(value: Any, where: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(x, str) and x.strip() for x in value):
+        raise JourneySpecError(f"{where}: expected a list of non-empty strings")
+    return tuple(value)
+
+
+def _parse_target(raw: dict[str, Any]) -> JourneyTarget:
+    allowed = frozenset(
+        {
+            "surface",
+            "base_url",
+            "viewport",
+            "observer_attestation",
+            "topology",
+            "app_executable",
+            "window_title_re",
+            "isolation",
+            "fixtures",
+        }
+    )
+    _check_keys(raw, allowed, "target")
+    surface = _require_str(raw, "surface", "target")
+    if surface not in SURFACES:
+        raise JourneySpecError(f"target.surface: expected one of {SURFACES}, got {surface!r}")
+
+    base_url = raw.get("base_url")
+    if surface == "web_cdp":
+        if not isinstance(base_url, str) or not base_url.strip():
+            raise JourneySpecError("target.base_url is required for web_cdp (no default host)")
+        parsed = urlparse(base_url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise JourneySpecError(
+                f"target.base_url: expected an http(s) URL, got {base_url!r}"
+            )
+    elif base_url is not None and not isinstance(base_url, str):
+        raise JourneySpecError("target.base_url: expected a string")
+
+    viewport: tuple[int, int] | None = None
+    if "viewport" in raw:
+        vp = raw["viewport"]
+        if (
+            not isinstance(vp, list)
+            or len(vp) != 2
+            or any(isinstance(x, bool) or not isinstance(x, int) or x <= 0 for x in vp)
+        ):
+            raise JourneySpecError("target.viewport: expected [width, height] positive integers")
+        viewport = (vp[0], vp[1])
+
+    observer = raw.get("observer_attestation", "optional")
+    if observer not in ("required", "optional", "off"):
+        raise JourneySpecError(
+            "target.observer_attestation: expected 'required', 'optional', or 'off'"
+        )
+    options = {k: v for k, v in raw.items() if k not in ("surface", "base_url", "viewport", "observer_attestation")}
+    return JourneyTarget(
+        surface=surface,
+        base_url=base_url if isinstance(base_url, str) else None,
+        viewport=viewport,
+        observer_attestation=observer,
+        options=options,
+    )
+
+
+def _parse_settle(raw: Any, where: str) -> SettleSpec:
+    data = _require_mapping(raw, where)
+    _check_keys(data, frozenset({"predicate", "quiet_ms", "timeout_s"}), where)
+    return SettleSpec(
+        predicate=_require_str(data, "predicate", where),
+        quiet_ms=_require_int(data, "quiet_ms", where, minimum=0, maximum=60000),
+        timeout_s=_require_int(data, "timeout_s", where, minimum=1, maximum=600),
+    )
+
+
+def _parse_vlm(raw: Any, where: str) -> VlmCheckpoint:
+    data = _require_mapping(raw, where)
+    _check_keys(data, frozenset({"prompt", "consensus"}), where)
+    consensus = data.get("consensus", False)
+    if not isinstance(consensus, bool):
+        raise JourneySpecError(f"{where}.consensus: expected a boolean")
+    return VlmCheckpoint(prompt=_require_str(data, "prompt", where), consensus=consensus)
+
+
+def _parse_idempotency(raw: Any, where: str) -> IdempotencySpec:
+    data = _require_mapping(raw, where)
+    _check_keys(data, frozenset({"mode", "unique_key"}), where)
+    mode = _require_str(data, "mode", where)
+    if mode not in _IDEMPOTENCY_MODES:
+        raise JourneySpecError(f"{where}.mode: expected one of {sorted(_IDEMPOTENCY_MODES)}")
+    key = data.get("unique_key")
+    if key is not None and not isinstance(key, str):
+        raise JourneySpecError(f"{where}.unique_key: expected a string")
+    return IdempotencySpec(mode=mode, unique_key=key)
+
+
+def _parse_step(raw: Any, index: int, surface: str) -> JourneyStep:
+    where = f"steps[{index}]"
+    data = _require_mapping(raw, where)
+    allowed = frozenset(
+        {
+            "id",
+            "action",
+            "risk",
+            "preconditions",
+            "expect_state",
+            "expect_fields",
+            "expect_files",
+            "expect_log_row",
+            "expect",
+            "expect_ui",
+            "postconditions",
+            "settle",
+            "vlm_checkpoint",
+            "idempotency",
+        }
+    )
+    _check_keys(data, allowed, where)
+    step_id = _require_str(data, "id", where)
+    action = _require_mapping(data.get("action"), f"{where}.action")
+    kind = _require_str(action, "kind", f"{where}.action")
+    if kind not in _ACTION_KINDS[surface]:
+        raise JourneySpecError(
+            f"{where}.action.kind: {kind!r} is not valid on surface {surface!r}"
+        )
+    risk = _require_str(data, "risk", where)
+    if risk not in RISK_TIERS:
+        raise JourneySpecError(f"{where}.risk: expected one of {RISK_TIERS}, got {risk!r}")
+
+    log_row = data.get("expect_log_row")
+    expect_ui = data.get("expect_ui")
+    expect_state = data.get("expect_state", {})
+    merged_expect = {**_require_mapping(expect_ui, f"{where}.expect_ui")} if expect_ui else {}
+    if "expect_state" in data:
+        merged_expect.update(_require_mapping(data["expect_state"], f"{where}.expect_state"))
+
+    return JourneyStep(
+        id=step_id,
+        action=dict(action),
+        risk=risk,
+        preconditions=_mapping_tuple(data.get("preconditions", []), f"{where}.preconditions"),
+        expect_state=dict(expect_state) if isinstance(expect_state, dict) else {},
+        expect_fields=_str_dict(data["expect_fields"], f"{where}.expect_fields")
+        if "expect_fields" in data
+        else {},
+        expect_files=_str_tuple(data["expect_files"], f"{where}.expect_files")
+        if "expect_files" in data
+        else (),
+        expect_log_row=_require_mapping(log_row, f"{where}.expect_log_row")
+        if log_row is not None
+        else None,
+        expect=merged_expect,
+        postconditions=_mapping_tuple(data.get("postconditions", []), f"{where}.postconditions"),
+        settle=_parse_settle(data["settle"], f"{where}.settle") if "settle" in data else None,
+        vlm_checkpoint=_parse_vlm(data["vlm_checkpoint"], f"{where}.vlm_checkpoint")
+        if "vlm_checkpoint" in data
+        else None,
+        idempotency=_parse_idempotency(data["idempotency"], f"{where}.idempotency")
+        if "idempotency" in data
+        else None,
+    )
+
+
+def _parse_budgets(raw: Any, step_count: int, vlm_count: int) -> Budgets:
+    data = _require_mapping(raw, "budgets") if raw is not None else {}
+    _check_keys(
+        data,
+        frozenset({"max_steps", "step_timeout_s", "vlms_max", "system2_circuit"}),
+        "budgets",
+    )
+    max_steps = _require_int(data, "max_steps", "budgets", minimum=1, maximum=500) if "max_steps" in data else max(25, step_count)
+    if step_count > max_steps:
+        raise JourneySpecError(
+            f"budgets.max_steps is {max_steps}, but the spec declares {step_count} steps"
+        )
+    step_timeout_s = (
+        _require_int(data, "step_timeout_s", "budgets", minimum=1, maximum=3600)
+        if "step_timeout_s" in data
+        else 15
+    )
+    vlms_max = (
+        _require_int(data, "vlms_max", "budgets", minimum=0, maximum=100)
+        if "vlms_max" in data
+        else vlm_count
+    )
+    if vlm_count > vlms_max:
+        raise JourneySpecError(
+            f"budgets.vlms_max is {vlms_max}, but the spec declares {vlm_count} VLM checkpoints"
+        )
+    circuit = data.get("system2_circuit")
+    if circuit is None:
+        failures, open_ticks = 3, 10
+    else:
+        c = _require_mapping(circuit, "budgets.system2_circuit")
+        _check_keys(c, frozenset({"max_consecutive_failures", "open_ticks"}), "budgets.system2_circuit")
+        failures = _require_int(c, "max_consecutive_failures", "budgets.system2_circuit", minimum=1)
+        open_ticks = _require_int(c, "open_ticks", "budgets.system2_circuit", minimum=1)
+    return Budgets(
+        max_steps=max_steps,
+        step_timeout_s=step_timeout_s,
+        vlms_max=vlms_max,
+        system2_max_consecutive_failures=failures,
+        system2_open_ticks=open_ticks,
+    )
+
+
+def _parse_mismatch(raw: Any) -> MismatchPolicy:
+    data = _require_mapping(raw, "on_mismatch") if raw is not None else {}
+    _check_keys(data, frozenset({"resnapshot", "max_retries", "fail_closed"}), "on_mismatch")
+    resnapshot = data.get("resnapshot", True)
+    fail_closed = data.get("fail_closed", True)
+    if not isinstance(resnapshot, bool) or not isinstance(fail_closed, bool):
+        raise JourneySpecError("on_mismatch: resnapshot and fail_closed must be booleans")
+    return MismatchPolicy(
+        resnapshot=resnapshot,
+        max_retries=_require_int(data, "max_retries", "on_mismatch", minimum=0, maximum=3)
+        if "max_retries" in data
+        else 1,
+        fail_closed=fail_closed,
+    )
+
+
+def load_journey_spec(path: Path) -> JourneySpec:
+    """Load and strictly validate a ``version: 2`` journey YAML file."""
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise JourneySpecError(f"cannot read journey spec {path}: {exc}") from exc
+    try:
+        doc = yaml.safe_load(raw_text)
+    except yaml.YAMLError as exc:
+        raise JourneySpecError(f"invalid YAML in {path}: {exc}") from exc
+
+    root = _require_mapping(doc, "root")
+    _check_keys(
+        root,
+        frozenset(
+            {
+                "version",
+                "id",
+                "title",
+                "role_owner",
+                "require_approval_tier",
+                "target",
+                "state_script",
+                "budgets",
+                "on_mismatch",
+                "steps",
+            }
+        ),
+        "root",
+    )
+    version = root.get("version")
+    if version != SUPPORTED_VERSION:
+        raise JourneySpecError(
+            f"{path.name}: unsupported version {version!r}; expected {SUPPORTED_VERSION}"
+        )
+    target = _parse_target(_require_mapping(root.get("target"), "target"))
+    raw_steps = root.get("steps")
+    if not isinstance(raw_steps, list) or not raw_steps:
+        raise JourneySpecError("steps: expected a non-empty list")
+    steps = tuple(_parse_step(s, i, target.surface) for i, s in enumerate(raw_steps))
+    ids = [s.id for s in steps]
+    if len(set(ids)) != len(ids):
+        raise JourneySpecError("steps: step ids must be unique")
+
+    tier = root.get("require_approval_tier")
+    if tier is not None and tier not in ("two-human", "single-reviewer"):
+        raise JourneySpecError(
+            "require_approval_tier: expected 'two-human' or 'single-reviewer'"
+        )
+    state_script = root.get("state_script")
+    if state_script is not None and not isinstance(state_script, str):
+        raise JourneySpecError("state_script: expected a string")
+    vlm_count = sum(1 for s in steps if s.vlm_checkpoint is not None)
+    fixtures = target.options.get("fixtures") or {}
+    if not isinstance(fixtures, dict):
+        raise JourneySpecError("target.fixtures: expected a mapping")
+
+    return JourneySpec(
+        path=path,
+        journey_id=_require_str(root, "id", "root"),
+        title=_require_str(root, "title", "root"),
+        role_owner=_require_str(root, "role_owner", "root"),
+        require_approval_tier=tier,
+        target=target,
+        state_script=state_script,
+        steps=steps,
+        budgets=_parse_budgets(root.get("budgets"), len(steps), vlm_count),
+        on_mismatch=_parse_mismatch(root.get("on_mismatch")),
+        fixtures=dict(fixtures),
+        raw_text=raw_text,
+        sha256=hashlib.sha256(raw_text.encode("utf-8")).hexdigest(),
+    )
