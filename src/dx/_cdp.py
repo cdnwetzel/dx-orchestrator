@@ -141,7 +141,10 @@ class WebSocket:
             response = bytearray()
             while b"\r\n\r\n" not in response:
                 _apply_deadline(self._sock, deadline)
-                chunk = self._sock.recv(4096)
+                try:
+                    chunk = self._sock.recv(4096)
+                except OSError as exc:
+                    raise CdpError(f"CDP handshake recv failed: {exc}") from exc
                 if not chunk:
                     raise CdpError("CDP endpoint closed during websocket handshake")
                 response.extend(chunk)
