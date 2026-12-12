@@ -89,6 +89,25 @@ class TestBoundaryIsMandatory:
         assert not any(tmp_path.iterdir()), "a rejected bundle left files behind"
 
 
+class TestJourneyDefaultBoundary:
+    def test_journey_boundary_is_valid_and_states_the_v2_limits(self):
+        from dx.evidence import JOURNEY_DEFAULT_BOUNDARY, JOURNEY_SCHEMA, _check_boundary
+
+        _check_boundary(JOURNEY_DEFAULT_BOUNDARY)
+        assert JOURNEY_SCHEMA == "dx.gui_verification.v2"
+        text = " ".join(JOURNEY_DEFAULT_BOUNDARY)
+        for phrase in (
+            "untested paths",
+            "not a human approval",
+            "RL-007",
+            "outcome_unknown",
+            "RL-011",
+            "not signed",
+            "EVIDENCE",
+        ):
+            assert phrase in text
+
+
 @pytest.mark.skipif(shutil.which("sha256sum") is None, reason="sha256sum not on PATH")
 class TestTamperEvidence:
     """`sha256sum -c SHA256SUMS` is the verify step, so it is tested with the
