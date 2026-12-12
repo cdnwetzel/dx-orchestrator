@@ -413,7 +413,11 @@ def _verify_journey_evidence(
                 f"expected {JOURNEY_SCHEMA!r}"
             )
         bound_head = str(manifest.get("source_head") or "")
-        if manifest.get("task_id") != args.task_id or bound_head != task_sha:
+        if (
+            manifest.get("task_id") != args.task_id
+            or not re.fullmatch(r"[0-9a-f]{40}", bound_head)
+            or bound_head != task_sha
+        ):
             raise LedgerError(
                 f"bound GUI journey bundle {bundle_dir} names task {manifest.get('task_id')!r} "
                 f"at source_head {bound_head[:12] or 'none'}, expected {args.task_id}@{task_sha[:12]}"

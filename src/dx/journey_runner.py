@@ -708,7 +708,8 @@ def run_journey(
                             circuit_open = True
 
             rec.outcome = StepOutcome.MET
-            consecutive_vlm_failures = 0
+            if rec.vlm is None or rec.vlm.get("verdict") == "met":
+                consecutive_vlm_failures = 0
             rec.duration_ms = int((time.monotonic() - started) * 1000)
     finally:
         adapter.close()

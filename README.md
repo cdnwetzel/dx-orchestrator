@@ -40,7 +40,7 @@ so every way the gate *fails* can be reproduced. It attests to no real work.
 Point `DX_LEDGER_REPO`, or `ledger.repo` in the manifest, at your own ledger to
 gate real merges.
 
-The test suite is the part built to be evaluated from outside: 1384 tests
+The test suite is the part built to be evaluated from outside: 1385 tests
 collected — all pass in a full local run with psoperator and Pillow installed;
 without them those tests skip (CI installs them), and the count-claim
 check itself stands down unless the invocation is exactly `pytest tests` —
@@ -95,7 +95,7 @@ walkthrough from a clean box to a real code-generation task.
 | `dx learn` | Continuous improvement, recommend-only: `run` reads pxx runs, the verified ledger, the psoperator audit chain and review manifests and ranks proposals; `queue`/`show`; a named human `accept`s (→ a dx task spec) or `reject`s; `link` names the implementing task; `efficacy` reports the observed before/after change in the metric fixed when it was proposed (correlational, not causal); `recover` completes or precisely refuses an interrupted store transaction. Never writes to the ledger; see `docs/learn.md` |
 | `dx verify-gui` | Capture screen (SSH or PSOperator observer) → check with a VLM → write a `dx.gui_verification.v1` bundle; or with `--journey <spec>`, run a closed-loop multi-step journey (`web_cdp` over loopback CDP, `windows_fixture` offline workspace, or `windows_uia` via PSOperator) → write a `dx.gui_verification.v2` bundle (`--source-head <sha> --bind-ledger <repo>` binds an `EVIDENCE` row before signing) |
 
-Exit codes: `0` success, `1` error or gate failure, `2` Anchored role refused, `3` the task itself failed, `4` the task finished but the checkout is parked on its task branch (branch mode; a person returns it). For `dx verify-gui --journey` specifically: `0` all steps `met`, `1` a postcondition `not_met` or the gatekeeper `refused` the action, `2` config/adapter error, settle timeout, or VLM `no_verdict`, and `3` `outcome_unknown` (a mutating response was lost after dispatch — never auto-resubmitted).
+Exit codes: `0` success, `1` error or gate failure, `2` Anchored role refused, `3` the task itself failed, `4` the task finished but the checkout is parked on its task branch (branch mode; a person returns it). For `dx verify-gui --journey` specifically: `0` all steps `met`, `1` a postcondition `not_met` or the gatekeeper `refused` the action, `2` config/adapter error or settle timeout, and `3` `outcome_unknown` (a mutating response was lost after dispatch — never auto-resubmitted).
 
 `2` is reserved for dx's own governance decision and is never produced by a tool dx shells out to — pxx exits 2 in the wild, so its code is printed rather than returned. If you read `2`, policy refused the run; if you read `3`, the run was allowed and the work failed.
 

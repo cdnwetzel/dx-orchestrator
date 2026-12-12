@@ -1054,7 +1054,7 @@ def cmd_run(args: argparse.Namespace) -> None:
             exit_code=0,
             started_at=run_started_at,
             snapshot=snapshot,
-            reason="zero_diff_success",
+            reason="no_evidence_bundle" if args.no_evidence else "zero_diff_success",
         )
 
     # The run succeeded. Say so in the ledger, now, while the executor still

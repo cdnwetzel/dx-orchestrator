@@ -4,7 +4,7 @@ Exit codes (distinct from the single-frame v1 path so callers can tell *why* a
 journey stopped):
     0  every step met (bundle written; optional EVIDENCE row bound)
     1  mechanical postcondition not_met, or action refused / T3 hard-blocked
-    2  config error, missing observer/adapter, settle timeout, or VLM no_verdict
+    2  config error, missing observer/adapter, or settle timeout
     3  mutating action dispatched but outcome unknown (never auto-resubmitted)
 """
 

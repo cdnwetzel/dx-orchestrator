@@ -47,17 +47,33 @@ def _apply_deadline(sock: socket.socket, deadline: float) -> None:
     sock.settimeout(remaining)
 
 
+def _send_all(sock: socket.socket, data: bytes, deadline: float) -> None:
+    view = memoryview(data)
+    try:
+        while view:
+            _apply_deadline(sock, deadline)
+            sent = sock.send(view)
+            if sent <= 0:
+                raise CdpError("CDP socket closed during send")
+            view = view[sent:]
+    except OSError as exc:
+        raise CdpError(f"CDP send failed: {exc}") from exc
+
+
 def _recv_exact(sock: socket.socket, n: int, deadline: float | None = None) -> bytes:
     if n > _MAX_FRAME_BYTES:
         raise CdpError(f"websocket frame length {n} exceeds {_MAX_FRAME_BYTES}-byte cap")
     buf = bytearray()
-    while len(buf) < n:
-        if deadline is not None:
-            _apply_deadline(sock, deadline)
-        chunk = sock.recv(n - len(buf))
-        if not chunk:
-            raise CdpError("websocket closed mid-frame")
-        buf.extend(chunk)
+    try:
+        while len(buf) < n:
+            if deadline is not None:
+                _apply_deadline(sock, deadline)
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                raise CdpError("websocket closed mid-frame")
+            buf.extend(chunk)
+    except OSError as exc:
+        raise CdpError(f"CDP recv failed: {exc}") from exc
     return bytes(buf)
 
 
@@ -121,7 +137,7 @@ class WebSocket:
                 f"Sec-WebSocket-Key: {key}\r\n"
                 "Sec-WebSocket-Version: 13\r\n\r\n"
             )
-            self._sock.sendall(request.encode("ascii"))
+            _send_all(self._sock, request.encode("ascii"), deadline)
             response = bytearray()
             while b"\r\n\r\n" not in response:
                 _apply_deadline(self._sock, deadline)
@@ -146,11 +162,10 @@ class WebSocket:
         payload = text.encode("utf-8")
         if len(payload) > _MAX_FRAME_BYTES:
             raise CdpError("outgoing CDP message exceeds 16 MiB cap")
-        _apply_deadline(
-            self._sock,
-            time.monotonic() + (getattr(self, "_timeout_s", 10.0) if timeout_s is None else timeout_s),
+        deadline = time.monotonic() + (
+            getattr(self, "_timeout_s", 10.0) if timeout_s is None else timeout_s
         )
-        self._sock.sendall(encode_frame(payload))
+        _send_all(self._sock, encode_frame(payload), deadline)
 
     def recv_text(self, timeout_s: float | None = None) -> str:
         default_timeout = getattr(self, "_timeout_s", 10.0)
@@ -162,7 +177,7 @@ class WebSocket:
             if opcode == 0x8:
                 raise CdpError("websocket closed by peer")
             if opcode == 0x9:  # ping -> pong
-                self._sock.sendall(encode_frame(payload, opcode=0xA))
+                _send_all(self._sock, encode_frame(payload, opcode=0xA), deadline)
                 continue
             if opcode == 0xA:  # pong
                 continue
