@@ -1,4 +1,5 @@
 """Strict loader for `version: 2` GUI journey specs."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -41,6 +42,7 @@ def _valid_web() -> dict:
                 "id": "submit",
                 "action": {"kind": "click", "role": "button", "name": "Create Matter"},
                 "risk": "T2",
+                "expect_state": {"route": "/matters", "banner_contains": "Matter created"},
                 "preconditions": [{"field_equals": {"[name=clientName]": "Test Client 001"}}],
                 "idempotency": {"mode": "verify_before_resubmit", "unique_key": "Test Client 001"},
                 "settle": {"predicate": "banner != null", "quiet_ms": 300, "timeout_s": 10},
@@ -168,3 +170,109 @@ class TestRefusals:
     def test_missing_file_is_refused(self, tmp_path: Path):
         with pytest.raises(JourneySpecError, match="cannot read"):
             load_journey_spec(tmp_path / "absent.yaml")
+
+
+class TestMutatingPostconditionGuard:
+    @pytest.mark.parametrize("risk", ["T1", "T2"])
+    @pytest.mark.parametrize(
+        "action",
+        [
+            {"kind": "click", "role": "button", "name": "Go"},
+            {"kind": "fill_form", "fields": {"[name=x]": "1"}},
+            {"kind": "press_key", "key": "Enter"},
+        ],
+    )
+    def test_mutating_web_steps_without_postconditions_rejected(self, tmp_path, action, risk):
+        data = _valid_web()
+        data["steps"] = [{"id": "act", "action": action, "risk": risk}]
+        with pytest.raises(JourneySpecError, match="must declare at least one mechanical"):
+            load_journey_spec(_write(tmp_path, data))
+
+    @pytest.mark.parametrize("risk", ["T0", "T1", "T2"])
+    @pytest.mark.parametrize("kind", ["click_uia", "fill_uia", "press_key"])
+    def test_windows_uia_mutating_guard(self, tmp_path, kind, risk):
+        data = _valid_web()
+        data["target"] = {"surface": "windows_uia"}
+        action = {"kind": kind, "control": {"automation_id": "go"}}
+        step = {"id": "act", "action": action, "risk": risk}
+        data["steps"] = [step]
+        if risk == "T0":
+            step["postconditions"] = [{"control_present": {"automation_id": "stop"}}]
+            with pytest.raises(JourneySpecError, match="cannot be tiered risk T0"):
+                load_journey_spec(_write(tmp_path, data))
+            return
+        with pytest.raises(JourneySpecError, match="must declare at least one mechanical"):
+            load_journey_spec(_write(tmp_path, data))
+        step["postconditions"] = [{"control_present": {"automation_id": "stop", "enabled": True}}]
+        assert load_journey_spec(_write(tmp_path, data)).steps[0].risk == risk
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            {"postconditions": []},
+            {"postconditions": [{"env_equals": {"MODE": "test"}}]},
+            {"expect": {}},
+            {"expect_fields": {}},
+            {"expect_files": []},
+            {"expect_log_row": {}},
+        ],
+    )
+    def test_empty_or_env_only_guards_rejected(self, tmp_path, extra):
+        data = _valid_web()
+        data["steps"] = [
+            {
+                "id": "act",
+                "action": {"kind": "click", "role": "button", "name": "Go"},
+                "risk": "T1",
+                **extra,
+            }
+        ]
+        with pytest.raises(JourneySpecError, match="must declare at least one mechanical"):
+            load_journey_spec(_write(tmp_path, data))
+
+    def test_no_browser_launched_only_on_fixture_surface(self, tmp_path):
+        data = _valid_web()
+        data["steps"] = [
+            {
+                "id": "act",
+                "action": {"kind": "click", "role": "button", "name": "Go"},
+                "risk": "T1",
+                "postconditions": [{"no_browser_launched": True}],
+            }
+        ]
+        with pytest.raises(JourneySpecError, match="only valid on windows_fixture"):
+            load_journey_spec(_write(tmp_path, data))
+
+    @pytest.mark.parametrize(
+        "cond",
+        [
+            {"control_present": {"automation_id": ""}},
+            {"control_present": {"automation_id": "   "}},
+            {"control_present": {"automation_id": "stop", "enabled": "true"}},
+            {"control_present": {"automation_id": "stop", "enabled": 1}},
+            {"control_present": {"automation_id": "stop", "enabled": None}},
+            {"control_present": {"automation_id": "stop", "extra": 1}},
+            {"control_present": {"enabled": True}},
+        ],
+    )
+    def test_malformed_control_present_rejected(self, tmp_path, cond):
+        data = _valid_web()
+        data["steps"][1]["postconditions"] = [cond]
+        with pytest.raises(JourneySpecError, match="control_present"):
+            load_journey_spec(_write(tmp_path, data))
+
+    @pytest.mark.parametrize("field", ["expect", "expect_ui", "expect_state"])
+    @pytest.mark.parametrize("bad", [[], "", 0, {"route": None}])
+    def test_malformed_expect_mappings_rejected(self, tmp_path, field, bad):
+        data = _valid_web()
+        data["steps"][1][field] = bad
+        with pytest.raises(JourneySpecError):
+            load_journey_spec(_write(tmp_path, data))
+
+    def test_non_mutating_steps_need_no_postconditions(self, tmp_path):
+        data = _valid_web()
+        data["steps"] = [
+            {"id": "open", "action": {"kind": "navigate", "url": "/matters/new"}, "risk": "T0"},
+            {"id": "wait", "action": {"kind": "wait_for", "selector": "#ok"}, "risk": "T1"},
+        ]
+        assert len(load_journey_spec(_write(tmp_path, data)).steps) == 2

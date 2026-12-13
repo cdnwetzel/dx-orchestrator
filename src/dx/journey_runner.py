@@ -34,8 +34,6 @@ EXIT_NOT_MET = 1
 EXIT_NO_VERDICT = 2
 EXIT_OUTCOME_UNKNOWN = 3
 
-_MUTATING_KINDS = frozenset({"click", "fill_form", "press_key", "click_uia", "fill_uia"})
-
 
 class StepOutcome(Enum):
     MET = "met"
@@ -232,8 +230,13 @@ def _check_expectations(
 
     for cond in step.postconditions:
         if cond.get("no_browser_launched") is True:
-            launched = bool(state.get("browser_launched", False))
-            checks.append({"kind": "no_browser_launched", "ok": not launched})
+            launched = state.get("browser_launched")
+            checks.append(
+                {
+                    "kind": "no_browser_launched",
+                    "ok": "browser_launched" in state and launched is False,
+                }
+            )
         elif "control_value_equals" in cond:
             spec = cond["control_value_equals"]
             aid = spec.get("automation_id") if isinstance(spec, dict) else None
@@ -253,6 +256,36 @@ def _check_expectations(
                     "expected": expected,
                     "actual": actual,
                     "ok": valid_spec and len(matches) == 1 and actual == expected,
+                }
+            )
+        elif "control_present" in cond:
+            spec = cond["control_present"]
+            aid = spec.get("automation_id") if isinstance(spec, dict) else None
+            want_enabled = spec.get("enabled") if isinstance(spec, dict) else None
+            valid_spec = (
+                isinstance(aid, str)
+                and bool(aid)
+                and (want_enabled is None or type(want_enabled) is bool)
+            )
+            raw_controls = state.get("controls")
+            matches = [
+                c
+                for c in (raw_controls if isinstance(raw_controls, list) else [])
+                if valid_spec and isinstance(c, dict) and c.get("automation_id") == aid
+            ]
+            actual_enabled = matches[0].get("enabled") if len(matches) == 1 else None
+            checks.append(
+                {
+                    "kind": "control_present",
+                    "automation_id": aid,
+                    "expected_enabled": want_enabled,
+                    "actual_enabled": actual_enabled,
+                    "ok": valid_spec
+                    and len(matches) == 1
+                    and (
+                        want_enabled is None
+                        or (type(actual_enabled) is bool and actual_enabled is want_enabled)
+                    ),
                 }
             )
         elif "env_equals" in cond:

@@ -1,4 +1,5 @@
 """Closed-loop journey runner outcomes and fixture execution."""
+
 from __future__ import annotations
 
 import json
@@ -38,10 +39,18 @@ def _spec_dict() -> dict:
             "system2_circuit": {"max_consecutive_failures": 2, "open_ticks": 5},
         },
         "steps": [
-            {"id": "open", "action": {"kind": "navigate", "url": "/new"}, "risk": "T0",
-             "expect_state": {"route": "/new"}},
-            {"id": "submit", "action": {"kind": "click", "role": "button", "name": "Create"},
-             "risk": "T2", "expect_state": {"banner": "Matter created"}},
+            {
+                "id": "open",
+                "action": {"kind": "navigate", "url": "/new"},
+                "risk": "T0",
+                "expect_state": {"route": "/new"},
+            },
+            {
+                "id": "submit",
+                "action": {"kind": "click", "role": "button", "name": "Create"},
+                "risk": "T2",
+                "expect_state": {"banner": "Matter created"},
+            },
         ],
     }
 
@@ -79,11 +88,13 @@ class _ScriptedAdapter:
 class TestRunnerOutcomes:
     def test_green_journey_returns_met_and_zero(self, tmp_path: Path):
         spec = _load(tmp_path, _spec_dict())
-        adapter = _ScriptedAdapter([
-            Observation({"route": "/new"}, b"png1"),
-            Observation({"route": "/new"}, b"png2"),
-            Observation({"banner": "Matter created"}, b"png3"),
-        ])
+        adapter = _ScriptedAdapter(
+            [
+                Observation({"route": "/new"}, b"png1"),
+                Observation({"route": "/new"}, b"png2"),
+                Observation({"banner": "Matter created"}, b"png3"),
+            ]
+        )
         result = run_journey(spec, adapter)
         assert result.passed is True
         assert result.exit_code == EXIT_MET
@@ -94,13 +105,17 @@ class TestRunnerOutcomes:
 
     def test_failed_postcondition_returns_not_met_and_stops(self, tmp_path: Path):
         data = _spec_dict()
-        data["steps"].append({"id": "never", "action": {"kind": "navigate", "url": "/x"}, "risk": "T0"})
+        data["steps"].append(
+            {"id": "never", "action": {"kind": "navigate", "url": "/x"}, "risk": "T0"}
+        )
         spec = _load(tmp_path, data)
-        adapter = _ScriptedAdapter([
-            Observation({"route": "/new"}, None),
-            Observation({"route": "/new"}, None),
-            Observation({"banner": "Validation error"}, None),
-        ])
+        adapter = _ScriptedAdapter(
+            [
+                Observation({"route": "/new"}, None),
+                Observation({"route": "/new"}, None),
+                Observation({"banner": "Validation error"}, None),
+            ]
+        )
         result = run_journey(spec, adapter)
         assert result.passed is False
         assert result.exit_code == EXIT_NOT_MET
@@ -126,14 +141,19 @@ class TestRunnerOutcomes:
         assert result.verdict is StepOutcome.REFUSED
         assert result.exit_code == EXIT_NOT_MET
         assert result.steps[-1].gatekeeper == {
-            "decision": "refused", "reason_code": "kill_switch", "approval_ref": None
+            "decision": "refused",
+            "reason_code": "kill_switch",
+            "approval_ref": None,
         }
 
     def test_lost_mutating_response_is_outcome_unknown_exit_3_never_retried(self, tmp_path: Path):
         spec = _load(tmp_path, _spec_dict())
         adapter = _ScriptedAdapter(
             [Observation({"route": "/new"}, None)],
-            [GateResult("approved", "ok"), GateResult("outcome_unknown", "cdp_transport_error:lost")],
+            [
+                GateResult("approved", "ok"),
+                GateResult("outcome_unknown", "cdp_transport_error:lost"),
+            ],
         )
         result = run_journey(spec, adapter)
         assert result.verdict is StepOutcome.OUTCOME_UNKNOWN
@@ -153,7 +173,9 @@ class TestRunnerOutcomes:
     def test_observer_loss_stops_immediately_never_clicks_blind(self, tmp_path: Path):
         data = _spec_dict()
         for i in range(3):
-            data["steps"].append({"id": f"s{i}", "action": {"kind": "navigate", "url": "/"}, "risk": "T0"})
+            data["steps"].append(
+                {"id": f"s{i}", "action": {"kind": "navigate", "url": "/"}, "risk": "T0"}
+            )
         spec = _load(tmp_path, data)
 
         class _Flaky(_ScriptedAdapter):
@@ -163,6 +185,7 @@ class TestRunnerOutcomes:
                 self.calls += 1
                 if self.calls > 2:
                     from dx._cdp import CdpError
+
                     raise CdpError("observer wedged")
                 return Observation({"route": "/new"}, None)
 
@@ -178,11 +201,13 @@ class TestRunnerOutcomes:
         data["steps"][0]["vlm_checkpoint"] = {"prompt": "OK?", "consensus": False}
         data["steps"][1]["vlm_checkpoint"] = {"prompt": "Saved?", "consensus": False}
         spec = _load(tmp_path, data)
-        adapter = _ScriptedAdapter([
-            Observation({"route": "/new"}, b"1"),
-            Observation({"route": "/new"}, b"2"),
-            Observation({"banner": "Matter created"}, b"3"),
-        ])
+        adapter = _ScriptedAdapter(
+            [
+                Observation({"route": "/new"}, b"1"),
+                Observation({"route": "/new"}, b"2"),
+                Observation({"banner": "Matter created"}, b"3"),
+            ]
+        )
         calls: list[str] = []
 
         def _dead_vlm(png: bytes, prompt: str) -> tuple[Verdict, str]:
@@ -194,27 +219,35 @@ class TestRunnerOutcomes:
         assert result.verdict is StepOutcome.MET
         assert result.steps[0].vlm["verdict"] == "no_verdict"
         assert result.steps[1].vlm["reason"] == "system2_circuit_open"
-        assert calls == ["OK?"], "circuit breaker must trip on the first no_verdict when threshold=1"
+        assert calls == ["OK?"], (
+            "circuit breaker must trip on the first no_verdict when threshold=1"
+        )
 
     def test_vlm_verdicts_are_advisory_under_rl007(self, tmp_path: Path):
         data = _spec_dict()
         data["steps"][1]["vlm_checkpoint"] = {"prompt": "Banner visible?", "consensus": False}
         spec = _load(tmp_path, data)
-        adapter = _ScriptedAdapter([
-            Observation({"route": "/new"}, None),
-            Observation({"route": "/new"}, None),
-            Observation({"banner": "Matter created"}, b"png"),
-        ])
-        result = run_journey(spec, adapter, vlm_judge=lambda png, prompt: (Verdict.NO_VERDICT, "prose"))
+        adapter = _ScriptedAdapter(
+            [
+                Observation({"route": "/new"}, None),
+                Observation({"route": "/new"}, None),
+                Observation({"banner": "Matter created"}, b"png"),
+            ]
+        )
+        result = run_journey(
+            spec, adapter, vlm_judge=lambda png, prompt: (Verdict.NO_VERDICT, "prose")
+        )
         assert result.verdict is StepOutcome.MET
         assert result.passed is True
         assert result.steps[1].vlm["verdict"] == "no_verdict"
 
-        adapter2 = _ScriptedAdapter([
-            Observation({"route": "/new"}, None),
-            Observation({"route": "/new"}, None),
-            Observation({"banner": "Matter created"}, b"png"),
-        ])
+        adapter2 = _ScriptedAdapter(
+            [
+                Observation({"route": "/new"}, None),
+                Observation({"route": "/new"}, None),
+                Observation({"banner": "Matter created"}, b"png"),
+            ]
+        )
         result2 = run_journey(spec, adapter2, vlm_judge=lambda png, prompt: (Verdict.NOT_MET, "NO"))
         assert result2.verdict is StepOutcome.MET
         assert result2.steps[1].vlm["verdict"] == "not_met"
@@ -232,25 +265,53 @@ class TestOfflineFixtureJourney:
                 "isolation": {"root": "C:\\Temp\\writs-e2e"},
             },
             "steps": [
-                {"id": "seed", "action": {"kind": "prepare_fixture_workspace"}, "risk": "T0",
-                 "expect_files": ["share/writs-today.txt", "share/cls-dockets.txt"]},
-                {"id": "dup", "action": {"kind": "fill_uia", "text": "G2600600`nG2600600"},
-                 "risk": "T1", "expect": {"alert_contains": "listed twice"},
-                 "postconditions": [{"no_browser_launched": True}]},
-                {"id": "partial", "action": {"kind": "drop_download_fixture",
-                                             "source": "right.pdf", "as_partial": True},
-                 "risk": "T1", "expect": {"filed": False}},
-                {"id": "wrong", "action": {"kind": "drop_download_fixture",
-                                           "source": "wrong_docket.pdf"},
-                 "risk": "T1", "expect": {"filed": False, "left_in_downloads": True}},
-                {"id": "right", "action": {"kind": "drop_download_fixture", "source": "right.pdf"},
-                 "risk": "T1",
-                 "expect_files": ["C:\\Temp\\writs-e2e\\writs\\G2600600\\G2600600_writ.pdf"],
-                 "expect_log_row": {"file": "njcourts-writs-log.csv", "fileno": "G2600600",
-                                    "docket": "MER-DC-004505-26",
-                                    "forbidden_columns": ["party_name", "debtor_ssn"]}},
-                {"id": "rerun", "action": {"kind": "click_uia", "name": "Go"}, "risk": "T1",
-                 "expect": {"action_label": "NO CHANGE / already filed", "overwrite_count": 0}},
+                {
+                    "id": "seed",
+                    "action": {"kind": "prepare_fixture_workspace"},
+                    "risk": "T0",
+                    "expect_files": ["share/writs-today.txt", "share/cls-dockets.txt"],
+                },
+                {
+                    "id": "dup",
+                    "action": {"kind": "fill_uia", "text": "G2600600\nG2600600"},
+                    "risk": "T1",
+                    "expect": {"alert_contains": "listed twice"},
+                    "postconditions": [{"no_browser_launched": True}],
+                },
+                {
+                    "id": "partial",
+                    "action": {
+                        "kind": "drop_download_fixture",
+                        "source": "right.pdf",
+                        "as_partial": True,
+                    },
+                    "risk": "T1",
+                    "expect": {"filed": False},
+                },
+                {
+                    "id": "wrong",
+                    "action": {"kind": "drop_download_fixture", "source": "wrong_docket.pdf"},
+                    "risk": "T1",
+                    "expect": {"filed": False, "left_in_downloads": True},
+                },
+                {
+                    "id": "right",
+                    "action": {"kind": "drop_download_fixture", "source": "right.pdf"},
+                    "risk": "T1",
+                    "expect_files": ["C:\\Temp\\writs-e2e\\writs\\G2600600\\G2600600_writ.pdf"],
+                    "expect_log_row": {
+                        "file": "njcourts-writs-log.csv",
+                        "fileno": "G2600600",
+                        "docket": "MER-DC-004505-26",
+                        "forbidden_columns": ["party_name", "debtor_ssn"],
+                    },
+                },
+                {
+                    "id": "rerun",
+                    "action": {"kind": "click_uia", "name": "Go"},
+                    "risk": "T1",
+                    "expect": {"action_label": "NO CHANGE / already filed", "overwrite_count": 0},
+                },
             ],
         }
         spec = _load(tmp_path, data)
@@ -262,8 +323,12 @@ class TestOfflineFixtureJourney:
         result = run_journey(spec, FixtureAdapter(workspace, fixtures, "C:\\Temp\\writs-e2e"))
         assert result.passed is True, json.dumps([s.as_json() for s in result.steps], indent=2)
         assert (workspace / "Downloads" / "wrong_docket.pdf").is_file()
-        assert (workspace / "writs" / "G2600600" / "G2600600_writ.pdf").read_bytes() == b"%PDF-1.4 stamped"
-        assert not list((workspace / "writs").rglob("* 2*")), "rerun must never overwrite or duplicate"
+        assert (
+            workspace / "writs" / "G2600600" / "G2600600_writ.pdf"
+        ).read_bytes() == b"%PDF-1.4 stamped"
+        assert not list((workspace / "writs").rglob("* 2*")), (
+            "rerun must never overwrite or duplicate"
+        )
 
     def test_fixture_path_traversal_is_refused(self, tmp_path: Path):
         from dx.journey_runner import _workspace_path
@@ -309,9 +374,9 @@ class TestCdpAdapter:
     def test_fill_form_missing_selector_refuses(self, tmp_path: Path):
         adapter, _ = self._adapter(tmp_path, [False])
         step = _load(tmp_path, _spec_dict()).steps[0]
-        step = type(step)(**{**step.__dict__, "action": {
-            "kind": "fill_form", "fields": {"[name=missing]": "x"}
-        }})
+        step = type(step)(
+            **{**step.__dict__, "action": {"kind": "fill_form", "fields": {"[name=missing]": "x"}}}
+        )
         gate = adapter.act(step, Observation({}, None))
         assert gate.decision == "refused"
         assert "field_not_found" in gate.reason_code
@@ -339,9 +404,7 @@ class TestJourneyCliRefusals:
         data = _spec_dict()
         data["target"]["observer_attestation"] = "required"
         spec_path = _load(tmp_path, data).path
-        args = build_parser().parse_args([
-            "verify-gui", "--journey", str(spec_path), "--json"
-        ])
+        args = build_parser().parse_args(["verify-gui", "--journey", str(spec_path), "--json"])
         with pytest.raises(SystemExit) as exc:
             args.func(args)
         assert exc.value.code == EXIT_NO_VERDICT
@@ -352,9 +415,9 @@ class TestJourneyCliRefusals:
 
         bad = tmp_path / "bad.yaml"
         bad.write_text("version: 2\nsteps: []\n")
-        args = build_parser().parse_args([
-            "verify-gui", "--journey", str(bad), "--evidence-dir", str(tmp_path / "ev"), "--json"
-        ])
+        args = build_parser().parse_args(
+            ["verify-gui", "--journey", str(bad), "--evidence-dir", str(tmp_path / "ev"), "--json"]
+        )
         with pytest.raises(SystemExit) as exc:
             args.func(args)
         assert exc.value.code == EXIT_NO_VERDICT
@@ -378,7 +441,12 @@ class TestPsoperatorAdapterTimeout:
         data = _spec_dict()
         data["target"] = {"surface": "windows_uia"}
         data["steps"] = [
-            {"id": "save", "action": {"kind": "click_uia", "target_element_id": "btn-save"}, "risk": "T1"}
+            {
+                "id": "save",
+                "action": {"kind": "click_uia", "target_element_id": "btn-save"},
+                "risk": "T1",
+                "postconditions": [{"control_present": {"automation_id": "btn-save"}}],
+            }
         ]
         spec = _load(tmp_path, data)
         adapter = PsoperatorAdapter(str(fake), timeout_s=0.2)
@@ -402,7 +470,12 @@ class TestPsoperatorAdapterTimeout:
         data = _spec_dict()
         data["target"] = {"surface": "windows_uia"}
         data["steps"] = [
-            {"id": "save", "action": {"kind": "click_uia", "target_element_id": "btn-save"}, "risk": "T1"}
+            {
+                "id": "save",
+                "action": {"kind": "click_uia", "target_element_id": "btn-save"},
+                "risk": "T1",
+                "postconditions": [{"control_present": {"automation_id": "btn-save"}}],
+            }
         ]
         result = run_journey(_load(tmp_path, data), PsoperatorAdapter(str(fake), timeout_s=2.0))
         assert result.verdict is StepOutcome.OUTCOME_UNKNOWN
@@ -414,14 +487,16 @@ class TestWebView2JourneyBridge:
         import sys
 
         fake = tmp_path / "fake-webview-psoperator"
-        observe_reply = json.dumps({
-            "state": {
-                "frame_id": 1,
-                "window_handle": 256,
-                "controls": [{"automation_id": "root", "value": control_value}],
-            },
-            "observer": {"frame_hash": "b" * 64},
-        })
+        observe_reply = json.dumps(
+            {
+                "state": {
+                    "frame_id": 1,
+                    "window_handle": 256,
+                    "controls": [{"automation_id": "root", "value": control_value}],
+                },
+                "observer": {"frame_hash": "b" * 64},
+            }
+        )
         fake.write_text(
             f"#!{sys.executable}\n"
             "import json, sys\n"
@@ -464,10 +539,17 @@ steps:
         from dx.journey_runner import PsoperatorAdapter
 
         fake = self._fake_psoperator(tmp_path, r"C:\Temp\writs-e2e\writs")
-        result = run_journey(self._spec(tmp_path), PsoperatorAdapter(str(fake), webview_window_class="Tauri Window"))
+        result = run_journey(
+            self._spec(tmp_path), PsoperatorAdapter(str(fake), webview_window_class="Tauri Window")
+        )
         assert result.passed
-        calls = [json.loads(line) for line in (tmp_path / "fake-webview-psoperator.log").read_text().splitlines()]
-        assert all("--webview-window-class" in c["argv"] and "Tauri Window" in c["argv"] for c in calls)
+        calls = [
+            json.loads(line)
+            for line in (tmp_path / "fake-webview-psoperator.log").read_text().splitlines()
+        ]
+        assert all(
+            "--webview-window-class" in c["argv"] and "Tauri Window" in c["argv"] for c in calls
+        )
         act = next(c["req"] for c in calls if c["req"]["op"] == "act")
         assert act["expected_window_handle"] == 256
         assert act["postconditions"][0]["control_value_equals"]["automation_id"] == "root"
@@ -476,16 +558,20 @@ steps:
         from dx.journey_runner import PsoperatorAdapter
 
         fake = self._fake_psoperator(tmp_path, r"N:\SCAN AUTOMATION")
-        result = run_journey(self._spec(tmp_path), PsoperatorAdapter(str(fake), webview_window_class="Tauri Window"))
+        result = run_journey(
+            self._spec(tmp_path), PsoperatorAdapter(str(fake), webview_window_class="Tauri Window")
+        )
         assert not result.passed and result.verdict is StepOutcome.NOT_MET
         failed = [c for c in result.steps[-1].postconditions if not c["ok"]]
-        assert failed == [{
-            "kind": "control_value_equals",
-            "automation_id": "root",
-            "expected": r"C:\Temp\writs-e2e\writs",
-            "actual": r"N:\SCAN AUTOMATION",
-            "ok": False,
-        }]
+        assert failed == [
+            {
+                "kind": "control_value_equals",
+                "automation_id": "root",
+                "expected": r"C:\Temp\writs-e2e\writs",
+                "actual": r"N:\SCAN AUTOMATION",
+                "ok": False,
+            }
+        ]
 
     def test_webview_window_class_requires_webview2_provider(self, tmp_path: Path):
         import pytest
@@ -510,20 +596,32 @@ steps:
         args = argparse.Namespace(psoperator_bin="psoperator")
         webview_spec = self._spec(tmp_path)
         adapter, _, _ = _build_adapter(args, webview_spec)
-        assert isinstance(adapter, PsoperatorAdapter) and adapter._webview_window_class == "Tauri Window"
-        native_raw = webview_spec.raw_text.replace("uia_provider: webview2\n  webview_window_class: \"Tauri Window\"", "uia_provider: native")
+        assert (
+            isinstance(adapter, PsoperatorAdapter)
+            and adapter._webview_window_class == "Tauri Window"
+        )
+        native_raw = webview_spec.raw_text.replace(
+            'uia_provider: webview2\n  webview_window_class: "Tauri Window"', "uia_provider: native"
+        )
         (tmp_path / "w1.yaml").write_text(native_raw)
         from dx.journey_spec import load_journey_spec
 
         native_adapter, _, _ = _build_adapter(args, load_journey_spec(tmp_path / "w1.yaml"))
-        assert isinstance(native_adapter, PsoperatorAdapter) and native_adapter._webview_window_class is None
+        assert (
+            isinstance(native_adapter, PsoperatorAdapter)
+            and native_adapter._webview_window_class is None
+        )
 
     def test_load_time_rejects_bad_postconditions_and_surface(self, tmp_path: Path):
         import pytest
 
         from dx.journey_spec import JourneySpecError, load_journey_spec
 
-        base = (tmp_path / "w1.yaml").read_text() if (tmp_path / "w1.yaml").exists() else self._spec(tmp_path).raw_text
+        base = (
+            (tmp_path / "w1.yaml").read_text()
+            if (tmp_path / "w1.yaml").exists()
+            else self._spec(tmp_path).raw_text
+        )
         bad_post = base.replace(
             "{ control_value_equals: { automation_id: root, text: 'C:\\Temp\\writs-e2e\\writs' } }",
             "{ control_value_equals: { automation_id: '' } }",
@@ -543,12 +641,132 @@ steps:
         monkeypatch.delenv("W1_SANDBOX_CHECK", raising=False)
         spec = self._spec(tmp_path)
         p = tmp_path / "w1.yaml"
-        p.write_text(spec.raw_text.replace(
-            "postconditions:\n      - { control_value_equals:",
-            "postconditions:\n      - { env_equals: { W1_SANDBOX_CHECK: 'on' } }\n      - { control_value_equals:",
-        ))
+        p.write_text(
+            spec.raw_text.replace(
+                "postconditions:\n      - { control_value_equals:",
+                "postconditions:\n      - { env_equals: { W1_SANDBOX_CHECK: 'on' } }\n      - { control_value_equals:",
+            )
+        )
         fake = self._fake_psoperator(tmp_path, r"C:\Temp\writs-e2e\writs")
-        result = run_journey(load_journey_spec(p), PsoperatorAdapter(str(fake), webview_window_class="Tauri Window"))
+        result = run_journey(
+            load_journey_spec(p), PsoperatorAdapter(str(fake), webview_window_class="Tauri Window")
+        )
         assert result.verdict is StepOutcome.NOT_MET
-        calls = [json.loads(line) for line in (tmp_path / "fake-webview-psoperator.log").read_text().splitlines()]
-        assert all(c["req"]["op"] == "observe" for c in calls), "mutating act must not run when dx env check fails"
+        calls = [
+            json.loads(line)
+            for line in (tmp_path / "fake-webview-psoperator.log").read_text().splitlines()
+        ]
+        assert all(c["req"]["op"] == "observe" for c in calls), (
+            "mutating act must not run when dx env check fails"
+        )
+
+    def test_unchecked_mutating_step_rejected_at_load(self, tmp_path: Path):
+        import pytest
+
+        from dx.journey_spec import JourneySpecError, load_journey_spec
+
+        p = tmp_path / "unchecked.yaml"
+        p.write_text(
+            "version: 2\nid: unchecked\ntitle: Unchecked\nrole_owner: sdet\n"
+            "target: {surface: windows_uia}\n"
+            "steps:\n  - id: go\n    action: {kind: click_uia, control: {automation_id: go}}\n    risk: T1\n"
+        )
+        with pytest.raises(
+            JourneySpecError, match="must declare at least one mechanical postcondition"
+        ):
+            load_journey_spec(p)
+
+    def test_control_present_checked_against_observed_controls(self, tmp_path: Path):
+        from dx.journey_runner import PsoperatorAdapter
+
+        spec = self._spec(tmp_path)
+        p = tmp_path / "w1.yaml"
+        p.write_text(
+            spec.raw_text
+            + "  - id: go\n    action: {kind: click_uia, control: {automation_id: go}}\n    risk: T1\n    postconditions: [{control_present: {automation_id: stop, enabled: true}}]\n"
+        )
+        loaded = load_journey_spec(p)
+        good_fake = self._fake_psoperator(tmp_path, r"C:\Temp\writs-e2e\writs")
+        good_fake.write_text(
+            good_fake.read_text().replace(
+                '"controls": [{"automation_id": "root", "value":',
+                '"controls": [{"automation_id": "stop", "enabled": true}, {"automation_id": "root", "value":',
+            )
+        )
+        assert run_journey(
+            loaded, PsoperatorAdapter(str(good_fake), webview_window_class="Tauri Window")
+        ).passed
+
+        bad_dir = tmp_path / "bad"
+        bad_dir.mkdir()
+        bad_fake = self._fake_psoperator(bad_dir, r"C:\Temp\writs-e2e\writs")
+        result = run_journey(
+            loaded, PsoperatorAdapter(str(bad_fake), webview_window_class="Tauri Window")
+        )
+        assert result.verdict is StepOutcome.NOT_MET
+        assert result.steps[-1].postconditions[-1]["kind"] == "control_present"
+
+    @pytest.mark.parametrize(
+        ("controls", "spec_cond", "expected_ok"),
+        [
+            ([{"automation_id": "stop", "enabled": False}], {"automation_id": "stop"}, True),
+            (
+                [{"automation_id": "stop", "enabled": False}],
+                {"automation_id": "stop", "enabled": False},
+                True,
+            ),
+            (
+                [{"automation_id": "stop", "enabled": True}],
+                {"automation_id": "stop", "enabled": False},
+                False,
+            ),
+            ([{"automation_id": "stop"}], {"automation_id": "stop", "enabled": True}, False),
+            (
+                [{"automation_id": "stop", "enabled": 1}],
+                {"automation_id": "stop", "enabled": True},
+                False,
+            ),
+            (
+                [
+                    {"automation_id": "stop", "enabled": True},
+                    {"automation_id": "stop", "enabled": True},
+                ],
+                {"automation_id": "stop"},
+                False,
+            ),
+            ([], {"automation_id": "stop"}, False),
+        ],
+    )
+    def test_control_present_edge_cases(self, tmp_path: Path, controls, spec_cond, expected_ok):
+        from dx.journey_runner import Observation, _check_expectations
+        from dx.journey_spec import _parse_step
+
+        step = _parse_step(
+            {
+                "id": "go",
+                "action": {"kind": "click_uia", "control": {"automation_id": "go"}},
+                "risk": "T1",
+                "postconditions": [{"control_present": spec_cond}],
+            },
+            0,
+            "windows_uia",
+        )
+        checks = _check_expectations(step, Observation({"controls": controls}, None))
+        assert checks[0]["ok"] is expected_ok
+
+    def test_failing_expect_mapping_yields_not_met(self, tmp_path: Path):
+        from dx.journey_runner import Observation, _check_expectations
+        from dx.journey_spec import _parse_step
+
+        step = _parse_step(
+            {
+                "id": "dup",
+                "action": {"kind": "fill_uia", "text": "G9999999\nG9999999"},
+                "risk": "T1",
+                "expect": {"alert_contains": "listed twice"},
+            },
+            0,
+            "windows_fixture",
+        )
+        checks = _check_expectations(step, Observation({"alert": "ok"}, None))
+        assert checks[0]["ok"] is False
