@@ -28,7 +28,6 @@ Neither store is the ledger and neither ever writes to it (RL-008).
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
@@ -41,6 +40,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
+from ._filelock import lock_exclusive, unlock
 from .learn_model import (
     Adoption,
     Corpus,
@@ -153,17 +153,19 @@ class JsonStore:
                 self._depth -= 1
             return
         fh = open(self.root / ".lock", "a+")
-        fcntl.flock(fh, fcntl.LOCK_EX)
+        lock_exclusive(fh)
         self._lock_fh, self._depth = fh, 1
         try:
             yield
         finally:
             self._depth, self._lock_fh = 0, None
-            fcntl.flock(fh, fcntl.LOCK_UN)
+            unlock(fh)
             fh.close()
 
     # ------------------------------------------------------------------ durable io
     def _fsync_dir(self) -> None:
+        if os.name == "nt":  # Windows cannot open() a directory for fsync
+            return
         fd = os.open(self.root, os.O_RDONLY)
         try:
             os.fsync(fd)

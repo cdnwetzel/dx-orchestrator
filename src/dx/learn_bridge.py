@@ -22,7 +22,6 @@ proposal fingerprint is still ours, and re-inspects after each change;
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 from collections.abc import Iterator
@@ -30,6 +29,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from ._filelock import lock_exclusive, unlock
 from .approval_tier import CONTROL_PLANE, classify
 from .learn_model import Recommendation
 
@@ -88,13 +88,13 @@ def cycle_lock(state_dir: Path) -> Iterator[None]:
     state_dir.mkdir(parents=True, exist_ok=True)
     with (state_dir / "cycle.lock").open("w") as fh:
         try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_exclusive(fh, blocking=False)
         except OSError as exc:
             raise CycleLockBusy("a pxx improvement cycle holds cycle.lock") from exc
         try:
             yield
         finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            unlock(fh)
 
 
 def _inbox(state_dir: Path, box: str, slug: str) -> Path:
