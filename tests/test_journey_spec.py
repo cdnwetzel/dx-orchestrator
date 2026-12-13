@@ -1,4 +1,5 @@
 """Strict loader for `version: 2` GUI journey specs."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -41,6 +42,7 @@ def _valid_web() -> dict:
                 "id": "submit",
                 "action": {"kind": "click", "role": "button", "name": "Create Matter"},
                 "risk": "T2",
+                "expect_state": {"route": "/matters", "banner_contains": "Matter created"},
                 "preconditions": [{"field_equals": {"[name=clientName]": "Test Client 001"}}],
                 "idempotency": {"mode": "verify_before_resubmit", "unique_key": "Test Client 001"},
                 "settle": {"predicate": "banner != null", "quiet_ms": 300, "timeout_s": 10},

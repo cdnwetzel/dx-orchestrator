@@ -302,6 +302,12 @@ def _parse_postconditions(raw: Any, where: str) -> tuple[dict[str, Any], ...]:
                 _require_str(check, "automation_id", f"{where}[{i}].control_value_equals")
                 if isinstance(check["text"], str):
                     continue
+        if keys == {"control_present"}:
+            check = _require_mapping(cond["control_present"], f"{where}[{i}].control_present")
+            if set(check) <= {"automation_id", "enabled"}:
+                _require_str(check, "automation_id", f"{where}[{i}].control_present")
+                if "enabled" not in check or type(check["enabled"]) is bool:
+                    continue
         raise JourneySpecError(f"{where}[{i}]: unknown or malformed postcondition {sorted(keys)}")
     return conds
 
@@ -344,9 +350,30 @@ def _parse_step(raw: Any, index: int, surface: str) -> JourneyStep:
     log_row = data.get("expect_log_row")
     expect_ui = data.get("expect_ui")
     expect_state = data.get("expect_state", {})
-    merged_expect = {**_require_mapping(expect_ui, f"{where}.expect_ui")} if expect_ui else {}
+    merged_expect: dict[str, Any] = {}
+    if "expect" in data:
+        merged_expect.update(_require_mapping(data["expect"], f"{where}.expect"))
+    if expect_ui:
+        merged_expect.update(_require_mapping(expect_ui, f"{where}.expect_ui"))
     if "expect_state" in data:
         merged_expect.update(_require_mapping(data["expect_state"], f"{where}.expect_state"))
+    postconditions = _parse_postconditions(
+        data.get("postconditions", []), f"{where}.postconditions"
+    )
+    if kind in ("click_uia", "fill_uia", "press_key", "click", "fill_form") and risk in (
+        "T1",
+        "T2",
+    ):
+        if not (
+            postconditions
+            or merged_expect
+            or data.get("expect_fields")
+            or data.get("expect_files")
+            or log_row
+        ):
+            raise JourneySpecError(
+                f"{where}: mutating {risk} step {step_id!r} must declare at least one mechanical postcondition"
+            )
 
     return JourneyStep(
         id=step_id,
@@ -364,9 +391,7 @@ def _parse_step(raw: Any, index: int, surface: str) -> JourneyStep:
         if log_row is not None
         else None,
         expect=merged_expect,
-        postconditions=_parse_postconditions(
-            data.get("postconditions", []), f"{where}.postconditions"
-        ),
+        postconditions=postconditions,
         settle=_parse_settle(data["settle"], f"{where}.settle") if "settle" in data else None,
         vlm_checkpoint=_parse_vlm(data["vlm_checkpoint"], f"{where}.vlm_checkpoint")
         if "vlm_checkpoint" in data

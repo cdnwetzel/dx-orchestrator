@@ -255,6 +255,33 @@ def _check_expectations(
                     "ok": valid_spec and len(matches) == 1 and actual == expected,
                 }
             )
+        elif "control_present" in cond:
+            spec = cond["control_present"]
+            aid = spec.get("automation_id") if isinstance(spec, dict) else None
+            want_enabled = spec.get("enabled") if isinstance(spec, dict) else None
+            valid_spec = (
+                isinstance(aid, str)
+                and bool(aid)
+                and (want_enabled is None or type(want_enabled) is bool)
+            )
+            raw_controls = state.get("controls")
+            matches = [
+                c
+                for c in (raw_controls if isinstance(raw_controls, list) else [])
+                if valid_spec and isinstance(c, dict) and c.get("automation_id") == aid
+            ]
+            actual_enabled = matches[0].get("enabled") if len(matches) == 1 else None
+            checks.append(
+                {
+                    "kind": "control_present",
+                    "automation_id": aid,
+                    "expected_enabled": want_enabled,
+                    "actual_enabled": actual_enabled,
+                    "ok": valid_spec
+                    and len(matches) == 1
+                    and (want_enabled is None or actual_enabled == want_enabled),
+                }
+            )
         elif "env_equals" in cond:
             checks.extend(_env_equals_checks(cond["env_equals"]))
         else:
