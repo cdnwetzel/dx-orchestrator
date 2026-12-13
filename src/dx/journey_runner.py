@@ -221,6 +221,25 @@ def _check_expectations(
         if cond.get("no_browser_launched") is True:
             launched = bool(state.get("browser_launched", False))
             checks.append({"kind": "no_browser_launched", "ok": not launched})
+        elif "control_value_equals" in cond:
+            spec = cond["control_value_equals"]
+            aid = spec.get("automation_id") if isinstance(spec, dict) else None
+            expected = spec.get("text") if isinstance(spec, dict) else None
+            raw_controls = state.get("controls")
+            matches = [
+                c for c in (raw_controls if isinstance(raw_controls, list) else [])
+                if isinstance(c, dict) and c.get("automation_id") == aid
+            ]
+            actual = matches[0].get("value") if len(matches) == 1 else None
+            checks.append({
+                "kind": "control_value_equals",
+                "automation_id": aid,
+                "expected": expected,
+                "actual": actual,
+                "ok": len(matches) == 1 and actual == expected,
+            })
+        elif "env_equals" not in cond:
+            checks.append({"kind": "unknown_postcondition", "ok": False, "keys": sorted(cond)})
     return checks
 
 
@@ -432,14 +451,24 @@ class PsoperatorAdapter:
     surface = "windows_uia"
     workspace: Path | None = None
 
-    def __init__(self, executable: str = "psoperator", timeout_s: float = 30.0) -> None:
+    def __init__(
+        self,
+        executable: str = "psoperator",
+        timeout_s: float = 30.0,
+        *,
+        webview_window_class: str | None = None,
+    ) -> None:
         self._executable = executable
         self._timeout_s = timeout_s
+        self._webview_window_class = webview_window_class
 
     def _call(self, payload: dict[str, Any], *, mutating: bool = False) -> dict[str, Any]:
+        cmd = [self._executable, "journey-step", "--request", json.dumps(payload)]
+        if self._webview_window_class is not None:
+            cmd += ["--webview-window-class", self._webview_window_class]
         try:
             proc = subprocess.run(
-                [self._executable, "journey-step", "--request", json.dumps(payload)],
+                cmd,
                 capture_output=True,
                 text=True,
                 timeout=self._timeout_s,
@@ -489,6 +518,8 @@ class PsoperatorAdapter:
                 "expected_state_hash": obs.state_hash,
                 "expected_frame_id": obs_frame_id,
                 "expected_frame_hash": obs_hash,
+                "expected_window_handle": obs.state.get("window_handle"),
+                "postconditions": list(step.postconditions),
             },
             mutating=True,
         )
@@ -507,9 +538,11 @@ class PsoperatorAdapter:
 
 def _locator_rung(action: dict[str, Any]) -> str | None:
     kind = action.get("kind")
-    if kind in ("navigate", "wait_for", "prepare_fixture_workspace", "drop_download_fixture"):
+    if kind in ("navigate", "wait_for", "prepare_fixture_workspace", "drop_download_fixture", "assert_env"):
         return "L0"
-    if kind in ("click", "click_uia") and action.get("role") or action.get("automation_id"):
+    if kind in ("click", "click_uia", "fill_uia") and (
+        action.get("role") or action.get("automation_id") or action.get("control")
+    ):
         return "L1"
     if kind in ("fill_form", "fill_uia", "press_key"):
         return "L1"

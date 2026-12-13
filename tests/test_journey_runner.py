@@ -407,3 +407,88 @@ class TestPsoperatorAdapterTimeout:
         result = run_journey(_load(tmp_path, data), PsoperatorAdapter(str(fake), timeout_s=2.0))
         assert result.verdict is StepOutcome.OUTCOME_UNKNOWN
         assert result.exit_code == EXIT_OUTCOME_UNKNOWN
+
+
+class TestWebView2JourneyBridge:
+    def _fake_psoperator(self, tmp_path: Path, control_value: str) -> Path:
+        import sys
+
+        fake = tmp_path / "fake-webview-psoperator"
+        observe_reply = json.dumps({
+            "state": {
+                "frame_id": 1,
+                "window_handle": 256,
+                "controls": [{"automation_id": "root", "value": control_value}],
+            },
+            "observer": {"frame_hash": "b" * 64},
+        })
+        fake.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "req = json.loads(sys.argv[sys.argv.index('--request') + 1])\n"
+            "with open(sys.argv[0] + '.log', 'a') as fh: fh.write(json.dumps({'argv': sys.argv, 'req': req}) + '\\n')\n"
+            "if req['op'] == 'observe':\n"
+            f"    print({observe_reply!r})\n"
+            "else:\n"
+            "    print(json.dumps({'decision': 'approved', 'reason_code': 'ok'}))\n"
+        )
+        fake.chmod(0o755)
+        return fake
+
+    def _spec(self, tmp_path: Path):
+        from dx.journey_spec import load_journey_spec
+
+        raw = """version: 2
+id: w1-webview
+title: WebView2 W1 bridge
+role_owner: sdet
+target:
+  surface: windows_uia
+  uia_provider: webview2
+  webview_window_class: "Tauri Window"
+steps:
+  - id: pin-root
+    action:
+      kind: fill_uia
+      control: { automation_id: root }
+      text: 'C:\\Temp\\writs-e2e\\writs'
+    risk: T1
+    postconditions:
+      - { control_value_equals: { automation_id: root, text: 'C:\\Temp\\writs-e2e\\writs' } }
+"""
+        p = tmp_path / "w1.yaml"
+        p.write_text(raw)
+        return load_journey_spec(p)
+
+    def test_webview_args_postconditions_and_readback_pass(self, tmp_path: Path):
+        from dx.journey_runner import PsoperatorAdapter
+
+        fake = self._fake_psoperator(tmp_path, r"C:\Temp\writs-e2e\writs")
+        result = run_journey(self._spec(tmp_path), PsoperatorAdapter(str(fake), webview_window_class="Tauri Window"))
+        assert result.passed
+        calls = [json.loads(line) for line in (tmp_path / "fake-webview-psoperator.log").read_text().splitlines()]
+        assert all("--webview-window-class" in c["argv"] and "Tauri Window" in c["argv"] for c in calls)
+        act = next(c["req"] for c in calls if c["req"]["op"] == "act")
+        assert act["expected_window_handle"] == 256
+        assert act["postconditions"][0]["control_value_equals"]["automation_id"] == "root"
+
+    def test_webview_readback_mismatch_fails_closed(self, tmp_path: Path):
+        from dx.journey_runner import PsoperatorAdapter
+
+        fake = self._fake_psoperator(tmp_path, r"N:\SCAN AUTOMATION")
+        result = run_journey(self._spec(tmp_path), PsoperatorAdapter(str(fake), webview_window_class="Tauri Window"))
+        assert not result.passed and result.verdict is StepOutcome.NOT_MET
+
+    def test_webview_window_class_requires_webview2_provider(self, tmp_path: Path):
+        import pytest
+
+        from dx.journey_spec import JourneySpecError, load_journey_spec
+
+        p = tmp_path / "bad.yaml"
+        p.write_text(
+            "version: 2\nid: bad\ntitle: Bad\nrole_owner: sdet\n"
+            "target: {surface: windows_uia, webview_window_class: 'Tauri Window'}\n"
+            "steps:\n  - id: s\n    action: {kind: assert_env, name: X, equals: y}\n    risk: T0\n"
+        )
+        with pytest.raises(JourneySpecError, match="requires uia_provider: webview2"):
+            load_journey_spec(p)

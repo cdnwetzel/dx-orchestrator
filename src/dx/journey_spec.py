@@ -26,7 +26,7 @@ RISK_TIERS = ("T0", "T1", "T2", "T3")
 
 _ACTION_KINDS: dict[str, frozenset[str]] = {
     "web_cdp": frozenset({"navigate", "click", "fill_form", "press_key", "wait_for"}),
-    "windows_uia": frozenset({"click_uia", "fill_uia", "press_key", "wait_for"}),
+    "windows_uia": frozenset({"click_uia", "fill_uia", "press_key", "wait_for", "assert_env"}),
     "windows_fixture": frozenset(
         {
             "prepare_fixture_workspace",
@@ -186,6 +186,8 @@ def _parse_target(raw: dict[str, Any]) -> JourneyTarget:
             "topology",
             "app_executable",
             "window_title_re",
+            "uia_provider",
+            "webview_window_class",
             "isolation",
             "fixtures",
         }
@@ -194,6 +196,15 @@ def _parse_target(raw: dict[str, Any]) -> JourneyTarget:
     surface = _require_str(raw, "surface", "target")
     if surface not in SURFACES:
         raise JourneySpecError(f"target.surface: expected one of {SURFACES}, got {surface!r}")
+
+    uia_provider = raw.get("uia_provider", "native")
+    if uia_provider not in ("native", "webview2"):
+        raise JourneySpecError("target.uia_provider: expected 'native' or 'webview2'")
+    if "webview_window_class" in raw or uia_provider == "webview2":
+        if uia_provider != "webview2":
+            raise JourneySpecError("target.webview_window_class requires uia_provider: webview2")
+        if "webview_window_class" in raw:
+            _require_str(raw, "webview_window_class", "target")
 
     base_url = raw.get("base_url")
     if surface == "web_cdp":
