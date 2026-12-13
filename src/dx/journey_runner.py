@@ -182,15 +182,26 @@ def _check_expectations(
             checks.append({"kind": key, "expected": expected, "actual": actual, "ok": ok})
         elif key.endswith("_equals") and key[:-7] in fields:
             actual = fields.get(key[:-7])
-            checks.append({"kind": key, "expected": expected, "actual": actual, "ok": actual == expected})
+            checks.append(
+                {"kind": key, "expected": expected, "actual": actual, "ok": actual == expected}
+            )
         else:
             actual = state.get(key)
-            checks.append({"kind": key, "expected": expected, "actual": actual, "ok": actual == expected})
+            checks.append(
+                {"kind": key, "expected": expected, "actual": actual, "ok": actual == expected}
+            )
 
     for selector, expected in step.expect_fields.items():
         actual = fields.get(selector)
-        checks.append({"kind": "field_equals", "field": selector, "expected": expected,
-                       "actual": actual, "ok": actual == expected})
+        checks.append(
+            {
+                "kind": "field_equals",
+                "field": selector,
+                "expected": expected,
+                "actual": actual,
+                "ok": actual == expected,
+            }
+        )
 
     for key, expected in step.expect.items():
         actual = state.get(key)
@@ -201,7 +212,9 @@ def _check_expectations(
         elif key.endswith("_from") and isinstance(actual, str):
             checks.append({"kind": key, "expected": expected, "actual": actual, "ok": True})
         else:
-            checks.append({"kind": key, "expected": expected, "actual": actual, "ok": actual == expected})
+            checks.append(
+                {"kind": key, "expected": expected, "actual": actual, "ok": actual == expected}
+            )
 
     for rel in step.expect_files:
         try:
@@ -221,7 +234,47 @@ def _check_expectations(
         if cond.get("no_browser_launched") is True:
             launched = bool(state.get("browser_launched", False))
             checks.append({"kind": "no_browser_launched", "ok": not launched})
+        elif "control_value_equals" in cond:
+            spec = cond["control_value_equals"]
+            aid = spec.get("automation_id") if isinstance(spec, dict) else None
+            expected = spec.get("text") if isinstance(spec, dict) else None
+            valid_spec = isinstance(aid, str) and bool(aid) and isinstance(expected, str)
+            raw_controls = state.get("controls")
+            matches = [
+                c
+                for c in (raw_controls if isinstance(raw_controls, list) else [])
+                if valid_spec and isinstance(c, dict) and c.get("automation_id") == aid
+            ]
+            actual = matches[0].get("value") if len(matches) == 1 else None
+            checks.append(
+                {
+                    "kind": "control_value_equals",
+                    "automation_id": aid,
+                    "expected": expected,
+                    "actual": actual,
+                    "ok": valid_spec and len(matches) == 1 and actual == expected,
+                }
+            )
+        elif "env_equals" in cond:
+            checks.extend(_env_equals_checks(cond["env_equals"]))
+        else:
+            checks.append({"kind": "unknown_postcondition", "ok": False, "keys": sorted(cond)})
     return checks
+
+
+def _env_equals_checks(mapping: Any) -> list[dict[str, Any]]:
+    import os
+
+    if not isinstance(mapping, dict) or not mapping:
+        return [{"kind": "env_equals", "ok": False}]
+    return [
+        {
+            "kind": "env_equals",
+            "name": k,
+            "ok": isinstance(k, str) and bool(k) and isinstance(v, str) and os.environ.get(k) == v,
+        }
+        for k, v in mapping.items()
+    ]
 
 
 def _check_log_row(
@@ -240,9 +293,13 @@ def _check_log_row(
         rows = list(csv.DictReader(fh))
     forbidden = spec.get("forbidden_columns") or []
     matched = [
-        r for r in rows
-        if all(str(r.get(k, "")) == str(v) for k, v in spec.items()
-               if k not in ("file", "forbidden_columns"))
+        r
+        for r in rows
+        if all(
+            str(r.get(k, "")) == str(v)
+            for k, v in spec.items()
+            if k not in ("file", "forbidden_columns")
+        )
     ]
     leaked = sorted({col for r in rows for col in forbidden if r.get(col)})
     return [
@@ -274,7 +331,11 @@ class FixtureAdapter:
         if self.fixtures_dir is None:
             return None
         candidate = (self.fixtures_dir / name).resolve()
-        return candidate if candidate.is_file() and candidate.is_relative_to(self.fixtures_dir.resolve()) else None
+        return (
+            candidate
+            if candidate.is_file() and candidate.is_relative_to(self.fixtures_dir.resolve())
+            else None
+        )
 
     def observe(self, step: JourneyStep) -> Observation:
         return Observation(state=dict(self.state), frame_png=None)
@@ -288,7 +349,9 @@ class FixtureAdapter:
             (self.root / "Downloads").mkdir(parents=True, exist_ok=True)
             (self.root / "writs").mkdir(parents=True, exist_ok=True)
             for filename in ("writs-today.txt", "cls-dockets.txt"):
-                (self.root / "share" / filename).write_text("G2600600 MER-DC-004505-26\n", encoding="utf-8")
+                (self.root / "share" / filename).write_text(
+                    "G2600600 MER-DC-004505-26\n", encoding="utf-8"
+                )
             self.state["workspace_ready"] = True
             return GateResult("approved", "fixture_workspace")
         if kind == "fill_uia":
@@ -326,7 +389,9 @@ class FixtureAdapter:
             out_dir = self.root / "writs" / "G2600600"
             out_dir.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(src, out_dir / "G2600600_writ.pdf")
-            with (self.root / "njcourts-writs-log.csv").open("a", encoding="utf-8", newline="") as fh:
+            with (self.root / "njcourts-writs-log.csv").open(
+                "a", encoding="utf-8", newline=""
+            ) as fh:
                 writer = csv.DictWriter(fh, fieldnames=["fileno", "docket"])
                 if fh.tell() == 0:
                     writer.writeheader()
@@ -432,31 +497,50 @@ class PsoperatorAdapter:
     surface = "windows_uia"
     workspace: Path | None = None
 
-    def __init__(self, executable: str = "psoperator", timeout_s: float = 30.0) -> None:
+    def __init__(
+        self,
+        executable: str = "psoperator",
+        timeout_s: float = 30.0,
+        *,
+        webview_window_class: str | None = None,
+    ) -> None:
         self._executable = executable
         self._timeout_s = timeout_s
+        self._webview_window_class = webview_window_class
 
     def _call(self, payload: dict[str, Any], *, mutating: bool = False) -> dict[str, Any]:
+        cmd = [self._executable, "journey-step", "--request", json.dumps(payload)]
+        if self._webview_window_class is not None:
+            cmd += ["--webview-window-class", self._webview_window_class]
         try:
             proc = subprocess.run(
-                [self._executable, "journey-step", "--request", json.dumps(payload)],
+                cmd,
                 capture_output=True,
                 text=True,
                 timeout=self._timeout_s,
             )
         except subprocess.TimeoutExpired as exc:
             if mutating:
-                return {"decision": "outcome_unknown", "reason_code": f"psoperator_timeout:{self._timeout_s}s"}
+                return {
+                    "decision": "outcome_unknown",
+                    "reason_code": f"psoperator_timeout:{self._timeout_s}s",
+                }
             raise CdpError(f"psoperator unavailable: {exc}") from exc
         except OSError as exc:
             if mutating:
-                return {"decision": "outcome_unknown", "reason_code": f"psoperator_lost:{type(exc).__name__}"}
+                return {
+                    "decision": "outcome_unknown",
+                    "reason_code": f"psoperator_lost:{type(exc).__name__}",
+                }
             raise CdpError(f"psoperator unavailable: {exc}") from exc
         try:
             data = json.loads(proc.stdout)
         except ValueError as exc:
             if mutating:
-                return {"decision": "outcome_unknown", "reason_code": f"psoperator_non_json_exit_{proc.returncode}"}
+                return {
+                    "decision": "outcome_unknown",
+                    "reason_code": f"psoperator_non_json_exit_{proc.returncode}",
+                }
             raise CdpError(f"psoperator returned non-JSON output (exit {proc.returncode})") from exc
         if not isinstance(data, dict):
             if mutating:
@@ -481,24 +565,30 @@ class PsoperatorAdapter:
         obs_hash = (obs.observer or {}).get("frame_hash")
         if obs_frame_id is None or not obs_hash:
             return GateResult("refused", "missing_observer_frame_evidence")
-        reply = self._call(
-            {
-                "op": "act",
-                "action": step.action,
-                "risk": step.risk,
-                "expected_state_hash": obs.state_hash,
-                "expected_frame_id": obs_frame_id,
-                "expected_frame_hash": obs_hash,
-            },
-            mutating=True,
-        )
+        payload: dict[str, Any] = {
+            "op": "act",
+            "action": step.action,
+            "risk": step.risk,
+            "expected_state_hash": obs.state_hash,
+            "expected_frame_id": obs_frame_id,
+            "expected_frame_hash": obs_hash,
+        }
+        if self._webview_window_class is not None:
+            hwnd = obs.state.get("window_handle")
+            if type(hwnd) is not int:
+                return GateResult("refused", "missing_window_handle")
+            payload["expected_window_handle"] = hwnd
+            payload["postconditions"] = list(step.postconditions)
+        reply = self._call(payload, mutating=True)
         decision = str(reply.get("decision", "refused"))
         if decision not in ("approved", "refused", "outcome_unknown"):
             decision = "refused"
         return GateResult(
             decision=decision,
             reason_code=str(reply.get("reason_code", "unknown")),
-            approval_ref=reply.get("approval_ref") if isinstance(reply.get("approval_ref"), str) else None,
+            approval_ref=reply.get("approval_ref")
+            if isinstance(reply.get("approval_ref"), str)
+            else None,
         )
 
     def close(self) -> None:
@@ -507,16 +597,26 @@ class PsoperatorAdapter:
 
 def _locator_rung(action: dict[str, Any]) -> str | None:
     kind = action.get("kind")
-    if kind in ("navigate", "wait_for", "prepare_fixture_workspace", "drop_download_fixture"):
+    if kind in (
+        "navigate",
+        "wait_for",
+        "prepare_fixture_workspace",
+        "drop_download_fixture",
+        "assert_env",
+    ):
         return "L0"
-    if kind in ("click", "click_uia") and action.get("role") or action.get("automation_id"):
+    if kind in ("click", "click_uia", "fill_uia") and (
+        action.get("role") or action.get("automation_id") or action.get("control")
+    ):
         return "L1"
     if kind in ("fill_form", "fill_uia", "press_key"):
         return "L1"
     return None
 
 
-def _snapshot_json(obs: Observation, step_dir: str, binary: dict[str, bytes], frame_name: str) -> dict[str, Any]:
+def _snapshot_json(
+    obs: Observation, step_dir: str, binary: dict[str, bytes], frame_name: str
+) -> dict[str, Any]:
     if obs.frame_png is not None:
         binary[f"{step_dir}/{frame_name}"] = obs.frame_png
     return {
@@ -581,10 +681,17 @@ def _preconditions_hold(
             expected = cond["field_equals"]
             ok = isinstance(expected, dict) and all(fields.get(k) == v for k, v in expected.items())
             checks.append({"kind": "pre_field_equals", "expected": expected, "ok": ok})
+        elif "env_equals" in cond:
+            checks.extend(_env_equals_checks(cond["env_equals"]))
         elif "file_exists" in cond:
             rel = cond["file_exists"]
-            checks.append({"kind": "pre_file_exists", "path": rel,
-                           "ok": workspace is not None and (workspace / str(rel)).is_file()})
+            checks.append(
+                {
+                    "kind": "pre_file_exists",
+                    "path": rel,
+                    "ok": workspace is not None and (workspace / str(rel)).is_file(),
+                }
+            )
         else:
             checks.append({"kind": "pre_unknown", "ok": False})
     return checks
@@ -654,6 +761,12 @@ def run_journey(
             rec.expected_state_hash = pre.state_hash
 
             pre_checks = _preconditions_hold(step, pre, ws)
+            pre_checks += [
+                check
+                for cond in step.postconditions
+                if "env_equals" in cond
+                for check in _env_equals_checks(cond["env_equals"])
+            ]
             if pre_checks and not all(c["ok"] for c in pre_checks):
                 rec.postconditions = pre_checks
                 rec.outcome = StepOutcome.NOT_MET
@@ -701,10 +814,15 @@ def run_journey(
                 else:
                     v_verdict, raw_reply = vlm_judge(post.frame_png, step.vlm_checkpoint.prompt)
                     rec.vlm = {"verdict": v_verdict.value, "raw_reply": raw_reply}
-                    vlms.append({"step": step.id, "verdict": v_verdict.value, "raw_reply": raw_reply})
+                    vlms.append(
+                        {"step": step.id, "verdict": v_verdict.value, "raw_reply": raw_reply}
+                    )
                     if v_verdict is Verdict.NO_VERDICT:
                         consecutive_vlm_failures += 1
-                        if consecutive_vlm_failures >= spec.budgets.system2_max_consecutive_failures:
+                        if (
+                            consecutive_vlm_failures
+                            >= spec.budgets.system2_max_consecutive_failures
+                        ):
                             circuit_open = True
 
             rec.outcome = StepOutcome.MET
@@ -730,9 +848,7 @@ def run_journey(
             rec.as_json(), indent=2, sort_keys=True, default=str
         )
     if vlms:
-        text_artifacts["vlms.jsonl"] = "".join(
-            json.dumps(v, sort_keys=True) + "\n" for v in vlms
-        )
+        text_artifacts["vlms.jsonl"] = "".join(json.dumps(v, sort_keys=True) + "\n" for v in vlms)
     return JourneyRunResult(
         passed=verdict is StepOutcome.MET,
         verdict=verdict,

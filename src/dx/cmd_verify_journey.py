@@ -104,7 +104,16 @@ def _build_adapter(
     if surface == "web_cdp":
         cdp = CdpSession.attach("127.0.0.1", args.cdp_port, timeout_s=min(timeout_s, 15.0))
         return CdpAdapter(cdp, spec, timeout_s), None, None
-    return PsoperatorAdapter(args.psoperator_bin, timeout_s=timeout_s), None, None
+    webview_class = (
+        spec.target.options.get("webview_window_class", "Tauri Window")
+        if spec.target.options.get("uia_provider") == "webview2"
+        else None
+    )
+    return (
+        PsoperatorAdapter(args.psoperator_bin, timeout_s=timeout_s, webview_window_class=webview_class),
+        None,
+        None,
+    )
 
 
 def _make_vlm_judge(args: argparse.Namespace) -> VlmJudge | None:
