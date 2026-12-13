@@ -20,6 +20,7 @@ overwrites (files are created with ``"x"``), only removes an entry whose
 proposal fingerprint is still ours, and re-inspects after each change;
 ``learn_forward`` records what it sees and surfaces any disagreement.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -37,8 +38,18 @@ FORWARDABLE_KINDS = frozenset({"variant_preference"})
 
 # The fields of pxx's Proposal.to_dict(). Triage rewrites "reason" and adds
 # "disposition"; these never change, so they identify an entry as ours.
-_PROPOSAL_KEYS = ("target", "operation", "evidence", "hypothesis", "expected_movement", "risk",
-                  "confidence", "basis", "root_cause", "reason_prompt_change_is_insufficient")
+_PROPOSAL_KEYS = (
+    "target",
+    "operation",
+    "evidence",
+    "hypothesis",
+    "expected_movement",
+    "risk",
+    "confidence",
+    "basis",
+    "root_cause",
+    "reason_prompt_change_is_insufficient",
+)
 
 
 class ForwardError(Exception):
@@ -50,8 +61,11 @@ class CycleLockBusy(ForwardError):
 
 
 def proposal_fingerprint(entry: dict[str, Any]) -> str:
-    return hashlib.sha256(json.dumps({k: entry.get(k) for k in _PROPOSAL_KEYS},
-                                     sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(
+        json.dumps(
+            {k: entry.get(k) for k in _PROPOSAL_KEYS}, sort_keys=True, separators=(",", ":")
+        ).encode()
+    ).hexdigest()
 
 
 def build_proposal(rec: Recommendation) -> tuple[str, dict[str, Any], str]:
@@ -67,26 +81,35 @@ def build_proposal(rec: Recommendation) -> tuple[str, dict[str, Any], str]:
         raise ForwardError("variant recommendation has no model or run evidence to forward")
     p_values = [float(v["p_best_better"]) for v in rec.evidence.get("dominates", {}).values()]
     proposal = Proposal(
-        target="model", operation="switch_model", evidence=runs,
-        hypothesis=(f"dx learn: in {rec.evidence.get('task_class')}, {best} has a credibly lower "
-                    f"pxx failure rate than {', '.join(sorted(rec.evidence.get('dominates', {})))}"),
+        target="model",
+        operation="switch_model",
+        evidence=runs,
+        hypothesis=(
+            f"dx learn: in {rec.evidence.get('task_class')}, {best} has a credibly lower "
+            f"pxx failure rate than {', '.join(sorted(rec.evidence.get('dominates', {})))}"
+        ),
         expected_movement=f"lower failure rate for {rec.evidence.get('task_class')} runs",
-        risk="medium",                       # pxx classifies a model switch as MEDIUM
+        risk="medium",  # pxx classifies a model switch as MEDIUM
         confidence=min(0.9, min(p_values) if p_values else 0.0),
         root_cause=str(RootCause.MODEL_CAPABILITY),
         reason_prompt_change_is_insufficient=(
-            "the same tasks succeed more often on another model; the difference is the model"))
+            "the same tasks succeed more often on another model; the difference is the model"
+        ),
+    )
     payload = proposal.to_dict()
     payload["reason"] = f"forwarded by dx learn (recommendation {rec.rec_key})"
-    return (proposal_slug(f"{proposal.target}:{proposal.operation}"), payload,
-            proposal_fingerprint(payload))
+    return (
+        proposal_slug(f"{proposal.target}:{proposal.operation}"),
+        payload,
+        proposal_fingerprint(payload),
+    )
 
 
 @contextmanager
 def cycle_lock(state_dir: Path) -> Iterator[None]:
     """pxx's own cycle.lock, non-blocking (a running cycle means: try next pass)."""
     state_dir.mkdir(parents=True, exist_ok=True)
-    with (state_dir / "cycle.lock").open("w") as fh:
+    with (state_dir / "cycle.lock").open("a+") as fh:
         try:
             lock_exclusive(fh, blocking=False)
         except OSError as exc:
@@ -107,7 +130,7 @@ def _read(path: Path) -> dict[str, Any] | None:
     except FileNotFoundError:
         return None
     except (OSError, ValueError):
-        return {}          # present but unreadable: treated as someone else's
+        return {}  # present but unreadable: treated as someone else's
     return data if isinstance(data, dict) else {}
 
 
@@ -144,10 +167,10 @@ def write_pending(state_dir: Path, slug: str, payload: dict[str, Any], fingerpri
         dest = _inbox(state_dir, "human-review-required", slug)
         dest.parent.mkdir(parents=True, exist_ok=True)
         try:
-            with dest.open("x", encoding="utf-8") as fh:     # never clobber
+            with dest.open("x", encoding="utf-8") as fh:  # never clobber
                 fh.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
         except FileExistsError:
-            pass   # someone created it between inspect and open: report what is there
+            pass  # someone created it between inspect and open: report what is there
         # triage takes no lock: a human may have acted in this very window, so the
         # answer is what the inbox holds now, not what we meant to do
         return inspect(state_dir, slug, fingerprint)
@@ -216,7 +239,7 @@ def render_spec(rec: Recommendation, task_id: str, *, accepted_by: str) -> str:
 
 - The fix is covered by a test that fails before the change and passes after.
 - Pre-registered success measure (fixed now, judged after merge by `dx learn efficacy`):
-  `{rec.metric['name']}` for `{rec.metric['key']}` falls after this task's MERGED row,
+  `{rec.metric["name"]}` for `{rec.metric["key"]}` falls after this task's MERGED row,
   with P >= 0.90 over at least the configured minimum of later observations.
   Link this task first: `dx learn link {rec.rec_key} --task {task_id}`.
 
