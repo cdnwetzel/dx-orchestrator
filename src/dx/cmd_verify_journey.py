@@ -95,11 +95,11 @@ def _build_adapter(
         else:
             cleanup = tempfile.TemporaryDirectory(prefix="dx-journey-ws-")
             root = Path(cleanup.name)
-        fixtures_dir = (
-            Path(args.fixtures_dir).expanduser().resolve() if args.fixtures_dir else None
-        )
+        fixtures_dir = Path(args.fixtures_dir).expanduser().resolve() if args.fixtures_dir else None
         isolation = spec.target.options.get("isolation") or {}
-        isolation_root = next(iter(isolation.values()), None) if isinstance(isolation, dict) else None
+        isolation_root = (
+            next(iter(isolation.values()), None) if isinstance(isolation, dict) else None
+        )
         return FixtureAdapter(root, fixtures_dir, isolation_root), root, cleanup
     if surface == "web_cdp":
         cdp = CdpSession.attach("127.0.0.1", args.cdp_port, timeout_s=min(timeout_s, 15.0))
@@ -110,7 +110,9 @@ def _build_adapter(
         else None
     )
     return (
-        PsoperatorAdapter(args.psoperator_bin, timeout_s=timeout_s, webview_window_class=webview_class),
+        PsoperatorAdapter(
+            args.psoperator_bin, timeout_s=timeout_s, webview_window_class=webview_class
+        ),
         None,
         None,
     )
@@ -172,6 +174,9 @@ def _bind_journey_evidence(
 
 def run_journey_command(args: argparse.Namespace) -> None:
     """Execute ``dx verify-gui --journey`` and exit with the contract code."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")  # cp1252 Windows consoles lack ✅/❌/🧾
     root = _evidence_root(args)
     spec_path = Path(args.journey).expanduser()
     try:
@@ -275,7 +280,11 @@ def _write_bundle(
             "spec_sha256": spec.sha256,
             "surface": spec.target.surface,
             "approval_tier": {"tier": spec.require_approval_tier},
-            "risk": {"per_action": per_action, "bundle_class": bundle_class, "any_T3": "T3" in per_action},
+            "risk": {
+                "per_action": per_action,
+                "bundle_class": bundle_class,
+                "any_T3": "T3" in per_action,
+            },
             "environment": {
                 "workspace": str(workspace) if workspace else None,
                 "cdp_port": args.cdp_port if spec.target.surface == "web_cdp" else None,

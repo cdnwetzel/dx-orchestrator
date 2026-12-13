@@ -8,6 +8,7 @@ revision before any pxx write and an outcome committed after. These tests
 cover the decision race, interruption at each step, duplicate prevention, and
 pxx's unlocked triage path (driven with pxx's real `triage.dispose`).
 """
+
 from __future__ import annotations
 
 import json
@@ -38,8 +39,11 @@ def _pending(pxx) -> list[Path]:
 
 def _actions(store: JsonStore) -> list[str]:
     path = store.root / "audit.jsonl"
-    return [json.loads(line)["action"] for line in path.read_text().splitlines()] \
-        if path.exists() else []
+    return (
+        [json.loads(line)["action"] for line in path.read_text().splitlines()]
+        if path.exists()
+        else []
+    )
 
 
 def _reject(store: JsonStore, key: str) -> None:
@@ -65,9 +69,9 @@ class TestForwardOrdering:
         """Even if the forwarder's view were stale (the race the old order had),
         the INTENT commit is checked against the recommendation's revision."""
         store, key = _seeded(tmp_path, pxx)
-        stale = store.load_recs()                     # read before the reject...
-        _reject(store, key)                           # ...a human rejects...
-        monkeypatch.setattr(store, "load_recs", lambda: stale)   # ...forwarder sees the old view
+        stale = store.load_recs()  # read before the reject...
+        _reject(store, key)  # ...a human rejects...
+        monkeypatch.setattr(store, "load_recs", lambda: stale)  # ...forwarder sees the old view
         [res] = forward_proposals(store, pxx.root, NOW)
         assert res["state"] == "SKIPPED" and "decided while" in res["note"]
         assert _pending(pxx) == [] and key not in store.load_forwards()
@@ -75,20 +79,30 @@ class TestForwardOrdering:
     def test_cli_pass_with_forwarding(self, tmp_path, pxx, monkeypatch, capsys):
         variant_world(pxx)
         monkeypatch.setenv("DX_LEARN_PXX_STATE", str(pxx.root))
-        _dx(monkeypatch, "learn", "run", "--no-ledger", "--forward-pxx", "--json",
-            "--now", NOW.isoformat())
+        _dx(
+            monkeypatch,
+            "learn",
+            "run",
+            "--no-ledger",
+            "--forward-pxx",
+            "--json",
+            "--now",
+            NOW.isoformat(),
+        )
         summary = json.loads(capsys.readouterr().out)
         assert [f["state"] for f in summary["forwarded"]] == ["WRITTEN"]
         assert len(_pending(pxx)) == 1
 
 
 class TestInterruption:
-    def test_crash_after_intent_before_write_resolves_and_writes_once(self, tmp_path, pxx,
-                                                                     monkeypatch):
+    def test_crash_after_intent_before_write_resolves_and_writes_once(
+        self, tmp_path, pxx, monkeypatch
+    ):
         store, key = _seeded(tmp_path, pxx)
 
         def die(*_a, **_k):
             raise SimulatedCrash("before pxx write")
+
         monkeypatch.setattr(learn_forward, "write_pending", die)
         with pytest.raises(SimulatedCrash):
             forward_proposals(store, pxx.root, NOW)
@@ -97,7 +111,7 @@ class TestInterruption:
         assert store.load_forwards()[key].state == "INTENT" and _pending(pxx) == []
         [row] = reconcile_forwards(store, pxx.root, NOW)
         assert row["state"] == "INTERRUPTED"
-        [res] = forward_proposals(store, pxx.root, NOW)     # retried once, written once
+        [res] = forward_proposals(store, pxx.root, NOW)  # retried once, written once
         assert res["state"] == "WRITTEN" and len(_pending(pxx)) == 1
 
     def test_crash_after_write_before_outcome_never_duplicates(self, tmp_path, pxx, monkeypatch):
@@ -108,6 +122,7 @@ class TestInterruption:
             if tx.action == "forward-outcome":
                 raise SimulatedCrash("before outcome")
             return real_commit(tx, **kw)
+
         monkeypatch.setattr(store, "commit", commit)
         with pytest.raises(SimulatedCrash):
             forward_proposals(store, pxx.root, NOW)
@@ -116,12 +131,14 @@ class TestInterruption:
         assert store.load_forwards()[key].state == "INTENT" and len(_pending(pxx)) == 1
         [row] = reconcile_forwards(store, pxx.root, NOW)
         assert row["state"] == "WRITTEN"
-        assert forward_proposals(store, pxx.root, NOW) == []   # not eligible: no second write
+        assert forward_proposals(store, pxx.root, NOW) == []  # not eligible: no second write
         assert len(_pending(pxx)) == 1
 
-    def test_interrupted_intent_whose_entry_a_pxx_human_already_decided(self, tmp_path, pxx,
-                                                                         monkeypatch):
+    def test_interrupted_intent_whose_entry_a_pxx_human_already_decided(
+        self, tmp_path, pxx, monkeypatch
+    ):
         from pxx.improve.triage import dispose
+
         store, key = _seeded(tmp_path, pxx)
         real_commit = store.commit
 
@@ -129,6 +146,7 @@ class TestInterruption:
             if tx.action == "forward-outcome":
                 raise SimulatedCrash("before outcome")
             return real_commit(tx, **kw)
+
         monkeypatch.setattr(store, "commit", commit)
         with pytest.raises(SimulatedCrash):
             forward_proposals(store, pxx.root, NOW)
@@ -137,12 +155,12 @@ class TestInterruption:
         dispose(pxx.root, store.load_forwards()[key].slug, qualify=True, by="Pat")
         [row] = reconcile_forwards(store, pxx.root, NOW)
         assert row["state"] == "WRITTEN" and row["pxx_view"] == "qualified"
-        assert forward_proposals(store, pxx.root, NOW) == []   # never re-raised in pxx
+        assert forward_proposals(store, pxx.root, NOW) == []  # never re-raised in pxx
 
     def test_reject_whose_withdraw_was_interrupted_is_settled_next_pass(self, tmp_path, pxx):
         store, key = _seeded(tmp_path, pxx)
         forward_proposals(store, pxx.root, NOW)
-        _reject(store, key)                       # decision landed; withdraw never ran
+        _reject(store, key)  # decision landed; withdraw never ran
         assert len(_pending(pxx)) == 1
         [row] = reconcile_forwards(store, pxx.root, NOW)
         assert row["state"] == "WITHDRAWN" and _pending(pxx) == []
@@ -161,13 +179,15 @@ class TestPxxTriageIsUnlocked:
         assert "WITHDRAWN" in capsys.readouterr().out and _pending(pxx) == []
         assert JsonStore(store.root).load_forwards()[key].state == "WITHDRAWN"
 
-    def test_pxx_human_qualified_while_dx_rejected_is_a_recorded_divergence(self, tmp_path, pxx,
-                                                                            monkeypatch, capsys):
+    def test_pxx_human_qualified_while_dx_rejected_is_a_recorded_divergence(
+        self, tmp_path, pxx, monkeypatch, capsys
+    ):
         from pxx.improve.triage import dispose
+
         store, key = _seeded(tmp_path, pxx)
         forward_proposals(store, pxx.root, NOW)
         slug = store.load_forwards()[key].slug
-        dispose(pxx.root, slug, qualify=True, by="Pat")          # pxx human, no lock
+        dispose(pxx.root, slug, qualify=True, by="Pat")  # pxx human, no lock
         monkeypatch.setenv("DX_LEARN_STORE", str(store.root))
         monkeypatch.setenv("DX_LEARN_PXX_STATE", str(pxx.root))
         _dx(monkeypatch, "learn", "reject", key, "--by", "Chris", "--note", "no")
@@ -187,29 +207,30 @@ class TestPxxTriageIsUnlocked:
         store, key = _seeded(tmp_path, pxx)
         forward_proposals(store, pxx.root, NOW)
         fwd = store.load_forwards()[key]
-        entry = json.loads(_pending(pxx)[0].read_text())             # triage reads
+        entry = json.loads(_pending(pxx)[0].read_text())  # triage reads
         _reject(store, key)
-        reconcile_forwards(store, pxx.root, NOW)                      # dx withdraws
+        reconcile_forwards(store, pxx.root, NOW)  # dx withdraws
         assert store.load_forwards()[key].state == "WITHDRAWN"
         entry["disposition"] = {"verdict": "qualified", "decided_by": "Pat"}
         qualified = pxx.root / "inbox" / "qualified" / f"{fwd.slug}.json"
         qualified.parent.mkdir(parents=True, exist_ok=True)
-        qualified.write_text(json.dumps(entry))                       # triage writes
+        qualified.write_text(json.dumps(entry))  # triage writes
         [row] = reconcile_forwards(store, pxx.root, NOW)
         assert row["divergence"] and "qualified" in row["divergence"]
 
-    def test_human_decides_in_pxx_between_our_create_and_recheck(self, tmp_path, pxx,
-                                                                 monkeypatch):
+    def test_human_decides_in_pxx_between_our_create_and_recheck(self, tmp_path, pxx, monkeypatch):
         from pxx.improve.triage import dispose
+
         store, key = _seeded(tmp_path, pxx)
         real_inspect = learn_bridge.inspect
         calls = {"n": 0}
 
         def racing_inspect(state_dir, slug, fp):
             calls["n"] += 1
-            if calls["n"] == 2:            # after our "x" create, before our re-check
+            if calls["n"] == 2:  # after our "x" create, before our re-check
                 dispose(state_dir, slug, qualify=False, note="pxx says no", by="Pat")
             return real_inspect(state_dir, slug, fp)
+
         monkeypatch.setattr(learn_bridge, "inspect", racing_inspect)
         [res] = forward_proposals(store, pxx.root, NOW)
         assert res["state"] == "WRITTEN" and "rejected it at once" in res["note"]
@@ -217,6 +238,7 @@ class TestPxxTriageIsUnlocked:
 
     def test_dx_accepted_but_pxx_rejected(self, tmp_path, pxx):
         from pxx.improve.triage import dispose
+
         store, key = _seeded(tmp_path, pxx)
         forward_proposals(store, pxx.root, NOW)
         dispose(pxx.root, store.load_forwards()[key].slug, qualify=False, note="no", by="Pat")
@@ -230,31 +252,35 @@ class TestPxxTriageIsUnlocked:
         slug = learn_bridge.build_proposal(store.load_recs()[key])[0]
         theirs = pxx.root.joinpath(*PENDING, f"{slug}.json")
         theirs.parent.mkdir(parents=True)
-        theirs.write_text(json.dumps({"target": "model", "operation": "switch_model",
-                                      "hypothesis": "pxx's own"}))
+        theirs.write_text(
+            json.dumps({"target": "model", "operation": "switch_model", "hypothesis": "pxx's own"})
+        )
         [res] = forward_proposals(store, pxx.root, NOW)
         assert res["state"] == "NOT_WRITTEN" and res["note"].startswith("retry:")
         assert json.loads(theirs.read_text())["hypothesis"] == "pxx's own"
-        theirs.unlink()                                  # pxx's entry is triaged away
+        theirs.unlink()  # pxx's entry is triaged away
         [res] = forward_proposals(store, pxx.root, NOW)  # so dx retries
         assert res["state"] == "WRITTEN" and len(_pending(pxx)) == 1
 
     def test_withdraw_postponed_while_cycle_lock_is_held(self, tmp_path, pxx):
-        import fcntl
+        from dx._filelock import lock_exclusive, unlock
+
         store, key = _seeded(tmp_path, pxx)
         forward_proposals(store, pxx.root, NOW)
         _reject(store, key)
-        with (pxx.root / "cycle.lock").open("w") as fh:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)      # a pxx cycle is running
+        with (pxx.root / "cycle.lock").open("a+") as fh:
+            lock_exclusive(fh)  # a pxx cycle is running
             [row] = reconcile_forwards(store, pxx.root, NOW)
             assert "withdraw pending" in row["note"] and len(_pending(pxx)) == 1
+            unlock(fh)
         [row] = reconcile_forwards(store, pxx.root, NOW)
         assert row["state"] == "WITHDRAWN"
 
 
 class TestNeverTouchesForeignEntries:
-    def test_create_never_clobbers_an_entry_that_appears_after_the_check(self, tmp_path, pxx,
-                                                                         monkeypatch):
+    def test_create_never_clobbers_an_entry_that_appears_after_the_check(
+        self, tmp_path, pxx, monkeypatch
+    ):
         store, key = _seeded(tmp_path, pxx)
         slug, payload, fp = learn_bridge.build_proposal(store.load_recs()[key])
         theirs = pxx.root.joinpath(*PENDING, f"{slug}.json")
@@ -263,11 +289,12 @@ class TestNeverTouchesForeignEntries:
 
         def late_writer(state_dir, s, f):
             calls["n"] += 1
-            if calls["n"] == 1:          # our pre-check sees nothing...
+            if calls["n"] == 1:  # our pre-check sees nothing...
                 theirs.parent.mkdir(parents=True, exist_ok=True)
                 theirs.write_text(json.dumps({"hypothesis": "pxx cycle wrote this"}))
-                return "absent"          # ...and pxx's cycle writes just after it
+                return "absent"  # ...and pxx's cycle writes just after it
             return real_inspect(state_dir, s, f)
+
         monkeypatch.setattr(learn_bridge, "inspect", late_writer)
         view = learn_bridge.write_pending(pxx.root, slug, payload, fp)
         assert view == "pending-other"
