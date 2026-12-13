@@ -201,7 +201,9 @@ def _parse_target(raw: dict[str, Any]) -> JourneyTarget:
     if uia_provider not in ("native", "webview2"):
         raise JourneySpecError("target.uia_provider: expected 'native' or 'webview2'")
     if ("uia_provider" in raw or "webview_window_class" in raw) and surface != "windows_uia":
-        raise JourneySpecError("target.uia_provider / webview_window_class require surface: windows_uia")
+        raise JourneySpecError(
+            "target.uia_provider / webview_window_class require surface: windows_uia"
+        )
     if "webview_window_class" in raw or uia_provider == "webview2":
         if uia_provider != "webview2":
             raise JourneySpecError("target.webview_window_class requires uia_provider: webview2")
@@ -214,9 +216,7 @@ def _parse_target(raw: dict[str, Any]) -> JourneyTarget:
             raise JourneySpecError("target.base_url is required for web_cdp (no default host)")
         parsed = urlparse(base_url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise JourneySpecError(
-                f"target.base_url: expected an http(s) URL, got {base_url!r}"
-            )
+            raise JourneySpecError(f"target.base_url: expected an http(s) URL, got {base_url!r}")
     elif base_url is not None and not isinstance(base_url, str):
         raise JourneySpecError("target.base_url: expected a string")
 
@@ -236,7 +236,11 @@ def _parse_target(raw: dict[str, Any]) -> JourneyTarget:
         raise JourneySpecError(
             "target.observer_attestation: expected 'required', 'optional', or 'off'"
         )
-    options = {k: v for k, v in raw.items() if k not in ("surface", "base_url", "viewport", "observer_attestation")}
+    options = {
+        k: v
+        for k, v in raw.items()
+        if k not in ("surface", "base_url", "viewport", "observer_attestation")
+    }
     return JourneyTarget(
         surface=surface,
         base_url=base_url if isinstance(base_url, str) else None,
@@ -286,10 +290,14 @@ def _parse_postconditions(raw: Any, where: str) -> tuple[dict[str, Any], ...]:
             continue
         if keys == {"env_equals"}:
             mapping = _require_mapping(cond["env_equals"], f"{where}[{i}].env_equals")
-            if mapping and all(k and isinstance(v, str) for k, v in mapping.items()):
+            if mapping and all(
+                isinstance(k, str) and k and isinstance(v, str) for k, v in mapping.items()
+            ):
                 continue
         if keys == {"control_value_equals"}:
-            check = _require_mapping(cond["control_value_equals"], f"{where}[{i}].control_value_equals")
+            check = _require_mapping(
+                cond["control_value_equals"], f"{where}[{i}].control_value_equals"
+            )
             if set(check) == {"automation_id", "text"}:
                 _require_str(check, "automation_id", f"{where}[{i}].control_value_equals")
                 if isinstance(check["text"], str):
@@ -324,9 +332,7 @@ def _parse_step(raw: Any, index: int, surface: str) -> JourneyStep:
     action = _require_mapping(data.get("action"), f"{where}.action")
     kind = _require_str(action, "kind", f"{where}.action")
     if kind not in _ACTION_KINDS[surface]:
-        raise JourneySpecError(
-            f"{where}.action.kind: {kind!r} is not valid on surface {surface!r}"
-        )
+        raise JourneySpecError(f"{where}.action.kind: {kind!r} is not valid on surface {surface!r}")
     if kind == "assert_env":
         _require_str(action, "name", f"{where}.action")
         if not isinstance(action.get("equals"), str):
@@ -358,7 +364,9 @@ def _parse_step(raw: Any, index: int, surface: str) -> JourneyStep:
         if log_row is not None
         else None,
         expect=merged_expect,
-        postconditions=_parse_postconditions(data.get("postconditions", []), f"{where}.postconditions"),
+        postconditions=_parse_postconditions(
+            data.get("postconditions", []), f"{where}.postconditions"
+        ),
         settle=_parse_settle(data["settle"], f"{where}.settle") if "settle" in data else None,
         vlm_checkpoint=_parse_vlm(data["vlm_checkpoint"], f"{where}.vlm_checkpoint")
         if "vlm_checkpoint" in data
@@ -376,7 +384,11 @@ def _parse_budgets(raw: Any, step_count: int, vlm_count: int) -> Budgets:
         frozenset({"max_steps", "step_timeout_s", "vlms_max", "system2_circuit"}),
         "budgets",
     )
-    max_steps = _require_int(data, "max_steps", "budgets", minimum=1, maximum=500) if "max_steps" in data else max(25, step_count)
+    max_steps = (
+        _require_int(data, "max_steps", "budgets", minimum=1, maximum=500)
+        if "max_steps" in data
+        else max(25, step_count)
+    )
     if step_count > max_steps:
         raise JourneySpecError(
             f"budgets.max_steps is {max_steps}, but the spec declares {step_count} steps"
@@ -400,7 +412,9 @@ def _parse_budgets(raw: Any, step_count: int, vlm_count: int) -> Budgets:
         failures, open_ticks = 3, 10
     else:
         c = _require_mapping(circuit, "budgets.system2_circuit")
-        _check_keys(c, frozenset({"max_consecutive_failures", "open_ticks"}), "budgets.system2_circuit")
+        _check_keys(
+            c, frozenset({"max_consecutive_failures", "open_ticks"}), "budgets.system2_circuit"
+        )
         failures = _require_int(c, "max_consecutive_failures", "budgets.system2_circuit", minimum=1)
         open_ticks = _require_int(c, "open_ticks", "budgets.system2_circuit", minimum=1)
     return Budgets(
@@ -474,9 +488,7 @@ def load_journey_spec(path: Path) -> JourneySpec:
 
     tier = root.get("require_approval_tier")
     if tier is not None and tier not in ("two-human", "single-reviewer"):
-        raise JourneySpecError(
-            "require_approval_tier: expected 'two-human' or 'single-reviewer'"
-        )
+        raise JourneySpecError("require_approval_tier: expected 'two-human' or 'single-reviewer'")
     state_script = root.get("state_script")
     if state_script is not None and not isinstance(state_script, str):
         raise JourneySpecError("state_script: expected a string")
