@@ -705,3 +705,68 @@ steps:
         )
         assert result.verdict is StepOutcome.NOT_MET
         assert result.steps[-1].postconditions[-1]["kind"] == "control_present"
+
+    @pytest.mark.parametrize(
+        ("controls", "spec_cond", "expected_ok"),
+        [
+            ([{"automation_id": "stop", "enabled": False}], {"automation_id": "stop"}, True),
+            (
+                [{"automation_id": "stop", "enabled": False}],
+                {"automation_id": "stop", "enabled": False},
+                True,
+            ),
+            (
+                [{"automation_id": "stop", "enabled": True}],
+                {"automation_id": "stop", "enabled": False},
+                False,
+            ),
+            ([{"automation_id": "stop"}], {"automation_id": "stop", "enabled": True}, False),
+            (
+                [{"automation_id": "stop", "enabled": 1}],
+                {"automation_id": "stop", "enabled": True},
+                False,
+            ),
+            (
+                [
+                    {"automation_id": "stop", "enabled": True},
+                    {"automation_id": "stop", "enabled": True},
+                ],
+                {"automation_id": "stop"},
+                False,
+            ),
+            ([], {"automation_id": "stop"}, False),
+        ],
+    )
+    def test_control_present_edge_cases(self, tmp_path: Path, controls, spec_cond, expected_ok):
+        from dx.journey_runner import Observation, _check_expectations
+        from dx.journey_spec import _parse_step
+
+        step = _parse_step(
+            {
+                "id": "go",
+                "action": {"kind": "click_uia", "control": {"automation_id": "go"}},
+                "risk": "T1",
+                "postconditions": [{"control_present": spec_cond}],
+            },
+            0,
+            "windows_uia",
+        )
+        checks = _check_expectations(step, Observation({"controls": controls}, None))
+        assert checks[0]["ok"] is expected_ok
+
+    def test_failing_expect_mapping_yields_not_met(self, tmp_path: Path):
+        from dx.journey_runner import Observation, _check_expectations
+        from dx.journey_spec import _parse_step
+
+        step = _parse_step(
+            {
+                "id": "dup",
+                "action": {"kind": "fill_uia", "text": "G9999999\nG9999999"},
+                "risk": "T1",
+                "expect": {"alert_contains": "listed twice"},
+            },
+            0,
+            "windows_fixture",
+        )
+        checks = _check_expectations(step, Observation({"alert": "ok"}, None))
+        assert checks[0]["ok"] is False
