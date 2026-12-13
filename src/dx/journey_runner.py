@@ -225,10 +225,11 @@ def _check_expectations(
             spec = cond["control_value_equals"]
             aid = spec.get("automation_id") if isinstance(spec, dict) else None
             expected = spec.get("text") if isinstance(spec, dict) else None
+            valid_spec = isinstance(aid, str) and bool(aid) and isinstance(expected, str)
             raw_controls = state.get("controls")
             matches = [
                 c for c in (raw_controls if isinstance(raw_controls, list) else [])
-                if isinstance(c, dict) and c.get("automation_id") == aid
+                if valid_spec and isinstance(c, dict) and c.get("automation_id") == aid
             ]
             actual = matches[0].get("value") if len(matches) == 1 else None
             checks.append({
@@ -236,11 +237,24 @@ def _check_expectations(
                 "automation_id": aid,
                 "expected": expected,
                 "actual": actual,
-                "ok": len(matches) == 1 and actual == expected,
+                "ok": valid_spec and len(matches) == 1 and actual == expected,
             })
-        elif "env_equals" not in cond:
+        elif "env_equals" in cond:
+            checks.extend(_env_equals_checks(cond["env_equals"]))
+        else:
             checks.append({"kind": "unknown_postcondition", "ok": False, "keys": sorted(cond)})
     return checks
+
+
+def _env_equals_checks(mapping: Any) -> list[dict[str, Any]]:
+    import os
+
+    if not isinstance(mapping, dict) or not mapping:
+        return [{"kind": "env_equals", "ok": False}]
+    return [
+        {"kind": "env_equals", "name": k, "ok": bool(k) and isinstance(v, str) and os.environ.get(k) == v}
+        for k, v in mapping.items()
+    ]
 
 
 def _check_log_row(
@@ -510,19 +524,21 @@ class PsoperatorAdapter:
         obs_hash = (obs.observer or {}).get("frame_hash")
         if obs_frame_id is None or not obs_hash:
             return GateResult("refused", "missing_observer_frame_evidence")
-        reply = self._call(
-            {
-                "op": "act",
-                "action": step.action,
-                "risk": step.risk,
-                "expected_state_hash": obs.state_hash,
-                "expected_frame_id": obs_frame_id,
-                "expected_frame_hash": obs_hash,
-                "expected_window_handle": obs.state.get("window_handle"),
-                "postconditions": list(step.postconditions),
-            },
-            mutating=True,
-        )
+        payload: dict[str, Any] = {
+            "op": "act",
+            "action": step.action,
+            "risk": step.risk,
+            "expected_state_hash": obs.state_hash,
+            "expected_frame_id": obs_frame_id,
+            "expected_frame_hash": obs_hash,
+        }
+        if self._webview_window_class is not None:
+            hwnd = obs.state.get("window_handle")
+            if type(hwnd) is not int:
+                return GateResult("refused", "missing_window_handle")
+            payload["expected_window_handle"] = hwnd
+            payload["postconditions"] = list(step.postconditions)
+        reply = self._call(payload, mutating=True)
         decision = str(reply.get("decision", "refused"))
         if decision not in ("approved", "refused", "outcome_unknown"):
             decision = "refused"
@@ -614,6 +630,8 @@ def _preconditions_hold(
             expected = cond["field_equals"]
             ok = isinstance(expected, dict) and all(fields.get(k) == v for k, v in expected.items())
             checks.append({"kind": "pre_field_equals", "expected": expected, "ok": ok})
+        elif "env_equals" in cond:
+            checks.extend(_env_equals_checks(cond["env_equals"]))
         elif "file_exists" in cond:
             rel = cond["file_exists"]
             checks.append({"kind": "pre_file_exists", "path": rel,
@@ -687,6 +705,12 @@ def run_journey(
             rec.expected_state_hash = pre.state_hash
 
             pre_checks = _preconditions_hold(step, pre, ws)
+            pre_checks += [
+                check
+                for cond in step.postconditions
+                if "env_equals" in cond
+                for check in _env_equals_checks(cond["env_equals"])
+            ]
             if pre_checks and not all(c["ok"] for c in pre_checks):
                 rec.postconditions = pre_checks
                 rec.outcome = StepOutcome.NOT_MET

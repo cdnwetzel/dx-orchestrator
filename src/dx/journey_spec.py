@@ -200,6 +200,8 @@ def _parse_target(raw: dict[str, Any]) -> JourneyTarget:
     uia_provider = raw.get("uia_provider", "native")
     if uia_provider not in ("native", "webview2"):
         raise JourneySpecError("target.uia_provider: expected 'native' or 'webview2'")
+    if ("uia_provider" in raw or "webview_window_class" in raw) and surface != "windows_uia":
+        raise JourneySpecError("target.uia_provider / webview_window_class require surface: windows_uia")
     if "webview_window_class" in raw or uia_provider == "webview2":
         if uia_provider != "webview2":
             raise JourneySpecError("target.webview_window_class requires uia_provider: webview2")
@@ -275,6 +277,27 @@ def _parse_idempotency(raw: Any, where: str) -> IdempotencySpec:
     return IdempotencySpec(mode=mode, unique_key=key)
 
 
+def _parse_postconditions(raw: Any, where: str) -> tuple[dict[str, Any], ...]:
+    """Reject unknown or malformed postconditions before any step can mutate."""
+    conds = _mapping_tuple(raw, where)
+    for i, cond in enumerate(conds):
+        keys = set(cond)
+        if keys == {"no_browser_launched"} and cond["no_browser_launched"] is True:
+            continue
+        if keys == {"env_equals"}:
+            mapping = _require_mapping(cond["env_equals"], f"{where}[{i}].env_equals")
+            if mapping and all(k and isinstance(v, str) for k, v in mapping.items()):
+                continue
+        if keys == {"control_value_equals"}:
+            check = _require_mapping(cond["control_value_equals"], f"{where}[{i}].control_value_equals")
+            if set(check) == {"automation_id", "text"}:
+                _require_str(check, "automation_id", f"{where}[{i}].control_value_equals")
+                if isinstance(check["text"], str):
+                    continue
+        raise JourneySpecError(f"{where}[{i}]: unknown or malformed postcondition {sorted(keys)}")
+    return conds
+
+
 def _parse_step(raw: Any, index: int, surface: str) -> JourneyStep:
     where = f"steps[{index}]"
     data = _require_mapping(raw, where)
@@ -304,6 +327,10 @@ def _parse_step(raw: Any, index: int, surface: str) -> JourneyStep:
         raise JourneySpecError(
             f"{where}.action.kind: {kind!r} is not valid on surface {surface!r}"
         )
+    if kind == "assert_env":
+        _require_str(action, "name", f"{where}.action")
+        if not isinstance(action.get("equals"), str):
+            raise JourneySpecError(f"{where}.action.equals: expected a string")
     risk = _require_str(data, "risk", where)
     if risk not in RISK_TIERS:
         raise JourneySpecError(f"{where}.risk: expected one of {RISK_TIERS}, got {risk!r}")
@@ -331,7 +358,7 @@ def _parse_step(raw: Any, index: int, surface: str) -> JourneyStep:
         if log_row is not None
         else None,
         expect=merged_expect,
-        postconditions=_mapping_tuple(data.get("postconditions", []), f"{where}.postconditions"),
+        postconditions=_parse_postconditions(data.get("postconditions", []), f"{where}.postconditions"),
         settle=_parse_settle(data["settle"], f"{where}.settle") if "settle" in data else None,
         vlm_checkpoint=_parse_vlm(data["vlm_checkpoint"], f"{where}.vlm_checkpoint")
         if "vlm_checkpoint" in data

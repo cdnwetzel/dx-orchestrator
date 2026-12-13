@@ -478,6 +478,14 @@ steps:
         fake = self._fake_psoperator(tmp_path, r"N:\SCAN AUTOMATION")
         result = run_journey(self._spec(tmp_path), PsoperatorAdapter(str(fake), webview_window_class="Tauri Window"))
         assert not result.passed and result.verdict is StepOutcome.NOT_MET
+        failed = [c for c in result.steps[-1].postconditions if not c["ok"]]
+        assert failed == [{
+            "kind": "control_value_equals",
+            "automation_id": "root",
+            "expected": r"C:\Temp\writs-e2e\writs",
+            "actual": r"N:\SCAN AUTOMATION",
+            "ok": False,
+        }]
 
     def test_webview_window_class_requires_webview2_provider(self, tmp_path: Path):
         import pytest
@@ -492,3 +500,55 @@ steps:
         )
         with pytest.raises(JourneySpecError, match="requires uia_provider: webview2"):
             load_journey_spec(p)
+
+    def test_build_adapter_webview_default_and_native(self, tmp_path: Path):
+        import argparse
+
+        from dx.cmd_verify_journey import _build_adapter
+        from dx.journey_runner import PsoperatorAdapter
+
+        args = argparse.Namespace(psoperator_bin="psoperator")
+        webview_spec = self._spec(tmp_path)
+        adapter, _, _ = _build_adapter(args, webview_spec)
+        assert isinstance(adapter, PsoperatorAdapter) and adapter._webview_window_class == "Tauri Window"
+        native_raw = webview_spec.raw_text.replace("uia_provider: webview2\n  webview_window_class: \"Tauri Window\"", "uia_provider: native")
+        (tmp_path / "w1.yaml").write_text(native_raw)
+        from dx.journey_spec import load_journey_spec
+
+        native_adapter, _, _ = _build_adapter(args, load_journey_spec(tmp_path / "w1.yaml"))
+        assert isinstance(native_adapter, PsoperatorAdapter) and native_adapter._webview_window_class is None
+
+    def test_load_time_rejects_bad_postconditions_and_surface(self, tmp_path: Path):
+        import pytest
+
+        from dx.journey_spec import JourneySpecError, load_journey_spec
+
+        base = (tmp_path / "w1.yaml").read_text() if (tmp_path / "w1.yaml").exists() else self._spec(tmp_path).raw_text
+        bad_post = base.replace(
+            "{ control_value_equals: { automation_id: root, text: 'C:\\Temp\\writs-e2e\\writs' } }",
+            "{ control_value_equals: { automation_id: '' } }",
+        )
+        p = tmp_path / "bad-post.yaml"
+        p.write_text(bad_post)
+        with pytest.raises(JourneySpecError, match="malformed postcondition"):
+            load_journey_spec(p)
+        bad_surface = base.replace("surface: windows_uia", "surface: windows_fixture")
+        p.write_text(bad_surface)
+        with pytest.raises(JourneySpecError, match="require surface: windows_uia"):
+            load_journey_spec(p)
+
+    def test_env_equals_checked_in_dx_before_act(self, tmp_path: Path, monkeypatch):
+        from dx.journey_runner import PsoperatorAdapter
+
+        monkeypatch.delenv("W1_SANDBOX_CHECK", raising=False)
+        spec = self._spec(tmp_path)
+        p = tmp_path / "w1.yaml"
+        p.write_text(spec.raw_text.replace(
+            "postconditions:\n      - { control_value_equals:",
+            "postconditions:\n      - { env_equals: { W1_SANDBOX_CHECK: 'on' } }\n      - { control_value_equals:",
+        ))
+        fake = self._fake_psoperator(tmp_path, r"C:\Temp\writs-e2e\writs")
+        result = run_journey(load_journey_spec(p), PsoperatorAdapter(str(fake), webview_window_class="Tauri Window"))
+        assert result.verdict is StepOutcome.NOT_MET
+        calls = [json.loads(line) for line in (tmp_path / "fake-webview-psoperator.log").read_text().splitlines()]
+        assert all(c["req"]["op"] == "observe" for c in calls), "mutating act must not run when dx env check fails"
