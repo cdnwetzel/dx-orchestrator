@@ -7,6 +7,15 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **`dx.gui_verification.v2` boundary policy for browser actuation.** States
+  that mutating `web_cdp` steps execute only through `psoperator`'s gatekeeper
+  (T2 approval floor on form fills, T3 hard-block on `portal_submit`), records
+  the A9 transport-probe SHA-256 (`transport_probe_sha256`) and A10 explicit
+  `resume.run_id` (verified steps never re-run; ambiguous steps block resume),
+  and notes that Tier 0 hermetic tests alone do not prove live browser actuation.
+
 ### Fixed
 
 - **Terminal ledger row on every `dx run` outcome (D-29).** Failed runs

@@ -122,6 +122,19 @@ JOURNEY_DEFAULT_BOUNDARY: tuple[str, ...] = (
     "An `outcome_unknown` result means a mutating response was lost after "
     "dispatch; side effects may still have occurred. It is never counted as a "
     "pass or silently resubmitted.",
+    "Mutating `web_cdp` steps run only through `psoperator`'s gatekeeper and "
+    "executor boundary, never through in-process CDP `evaluate` or raw key "
+    "dispatch. Mutating browser form fills carry a T2 approval floor and "
+    "`portal_submit` is T3 hard-blocked; an unavailable gatekeeper refuses the "
+    "step. An A9 transport-probe SHA-256 (`transport_probe_sha256`) binds the "
+    "human-admitted origin and mode; missing, expired, or mode-mismatched "
+    "probes refuse launch, and a bot challenge or off-allowlist redirect halts "
+    "the run rather than retrying around it.",
+    "An A10 `resume.run_id` is explicit human direction, never inferred. "
+    "Verified steps are never re-executed; a prior `running` or "
+    "`outcome_unknown` step blocks resume until a human resolves it against the "
+    "live application. Green hermetic tests (Tier 0) do not by themselves prove "
+    "live browser actuation on the target host.",
     "Text artifacts, state extracts, manifest fields and this README passed "
     "`dx`'s capture-time credential redaction filter (RL-011), replacing "
     "credential-shaped strings with `[REDACTED:<label>]` before write. Any "
