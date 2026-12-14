@@ -107,6 +107,22 @@ class TestJourneyDefaultBoundary:
         ):
             assert phrase in text
 
+    def test_journey_boundary_states_browser_gatekeeper_and_resume_limits(self):
+        from dx.evidence import JOURNEY_DEFAULT_BOUNDARY
+
+        text = " ".join(JOURNEY_DEFAULT_BOUNDARY)
+        for phrase in (
+            "psoperator",
+            "T2 approval floor",
+            "T3 hard-blocked",
+            "transport_probe_sha256",
+            "refuse launch",
+            "bot challenge",
+            "never re-executed",
+            "Tier 0",
+        ):
+            assert phrase in text
+
 
 @pytest.mark.skipif(shutil.which("sha256sum") is None, reason="sha256sum not on PATH")
 class TestTamperEvidence:
