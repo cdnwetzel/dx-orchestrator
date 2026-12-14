@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path, PureWindowsPath
@@ -440,80 +441,241 @@ class FixtureAdapter:
 
 
 class CdpAdapter:
-    """Drives a local headless Chrome over CDP for ``web_cdp`` journeys."""
+    """Drives ``web_cdp`` journeys with all mutations routed through PSOperator's gatekeeper.
+
+    Read-only navigation and screenshots use loopback CDP directly (guarded by
+    the A9 origin allowlist when a transport probe is attached). Mutating steps
+    (``click``, ``fill_form``, ``press_key``, ``download``) resolve semantic
+    ``role`` + ``name`` locators against the signed DOM elements returned by
+    ``psoperator journey-step --browser-cdp-port`` and never fall back to
+    in-process CDP mutation.
+    """
 
     surface = "web_cdp"
     workspace: Path | None = None
 
-    def __init__(self, cdp: CdpSession, spec: JourneySpec, timeout_s: float) -> None:
+    def __init__(
+        self,
+        cdp: CdpSession,
+        spec: JourneySpec,
+        timeout_s: float,
+        *,
+        psoperator_bin: str | None = None,
+        cdp_port: int = 9222,
+        runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> None:
         self._cdp = cdp
         self._spec = spec
         self._timeout_s = timeout_s
+        self._psoperator_bin = psoperator_bin
+        self._cdp_port = cdp_port
+        self._runner = runner or self._subprocess_runner
+        self._allowed_origins = self._probe_origins(spec)
+        self._expires_at = (
+            float(spec.target.transport_probe["probed_at"]) + float(spec.target.transport_probe["ttl_days"]) * 86_400
+            if spec.target.transport_probe
+            else None
+        )
+        self._mutated = False
+
+    @staticmethod
+    def _probe_origins(spec: JourneySpec) -> frozenset[str]:
+        from .journey_spec import canonical_web_origin
+
+        probe = spec.target.transport_probe
+        if probe is None:
+            assert spec.target.base_url is not None
+            return frozenset((canonical_web_origin(spec.target.base_url),))
+        return frozenset((probe["origin"], *(probe.get("allowed_origins") or [])))
+
+    def _check_origin(self, url: str) -> str | None:
+        from .journey_spec import JourneySpecError, canonical_web_origin
+
+        if self._expires_at is not None and time.time() > self._expires_at:
+            return "transport_probe_expired"
+        try:
+            origin = canonical_web_origin(url)
+        except JourneySpecError as exc:
+            return f"invalid_origin:{exc}"
+        if origin not in self._allowed_origins:
+            return f"origin_outside_allowlist:{origin}"
+        return None
+
+    def _subprocess_runner(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self._psoperator_bin is None:
+            return {
+                "decision": "refused",
+                "reason_code": "psoperator_required_for_web_cdp_mutation",
+            }
+        cmd = [
+            self._psoperator_bin,
+            "journey-step",
+            "--request",
+            json.dumps(payload),
+            "--browser-cdp-port",
+            str(self._cdp_port),
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=self._timeout_s)
+        except subprocess.TimeoutExpired:
+            return {
+                "decision": "outcome_unknown",
+                "reason_code": f"psoperator_timeout:{self._timeout_s}s",
+            }
+        except OSError as exc:
+            return {
+                "decision": "refused",
+                "reason_code": f"psoperator_unavailable:{type(exc).__name__}",
+            }
+        try:
+            data = json.loads(proc.stdout)
+        except ValueError:
+            return {
+                "decision": "outcome_unknown",
+                "reason_code": f"psoperator_non_json_exit_{proc.returncode}",
+            }
+        return (
+            data
+            if isinstance(data, dict)
+            else {"decision": "refused", "reason_code": "psoperator_non_object_reply"}
+        )
 
     def observe(self, step: JourneyStep) -> Observation:
         state: dict[str, Any] = {}
         if self._spec.state_script:
             value = self._cdp.evaluate(f"({self._spec.state_script})()")
             state = dict(value) if isinstance(value, dict) else {"value": value}
+        state["url"] = self._cdp.evaluate("location.href")
+        if self._psoperator_bin is not None:
+            reply = self._runner({"op": "observe"})
+            if "state" not in reply and (
+                "error" in reply or reply.get("decision") in ("refused", "outcome_unknown")
+            ):
+                raise CdpError(f"psoperator browser observe failed: {reply.get('error') or reply.get('reason_code')}")
+            obs_state = reply.get("state")
+            if isinstance(obs_state, dict):
+                state["elements"] = obs_state.get("elements", [])
+                state["frame_id"] = obs_state.get("frame_id")
+            state["observer_frame_hash"] = (reply.get("observer") or {}).get("frame_hash")
+            return Observation(
+                state=state, frame_png=self._cdp.screenshot_png(), observer=reply.get("observer")
+            )
         return Observation(state=state, frame_png=self._cdp.screenshot_png())
 
+    def _find_element(self, obs: Observation, role: str, name: str) -> str | None:
+        matches = [
+            e["id"]
+            for e in obs.state.get("elements", [])
+            if isinstance(e, dict)
+            and e.get("role") == role
+            and e.get("label") in (f"{role}: {name}", f"{role}(password): {name}")
+        ]
+        return matches[0] if len(matches) == 1 else None
+
+    def _gate_call(self, obs: Observation, action: dict[str, Any]) -> GateResult:
+        frame_id = obs.state.get("frame_id")
+        frame_hash = obs.state.get("observer_frame_hash")
+        if type(frame_id) is not int or not isinstance(frame_hash, str):
+            return GateResult("refused", "missing_observer_frame_evidence")
+        reply = self._runner(
+            {
+                "op": "act",
+                "action": action,
+                "expected_frame_id": frame_id,
+                "expected_frame_hash": frame_hash,
+                "postconditions": [{"kind": "frame_changed"}],
+            }
+        )
+        decision = str(reply.get("decision", "refused"))
+        if decision not in ("approved", "refused", "outcome_unknown"):
+            decision = "refused"
+        if decision != "refused":
+            self._mutated = True
+        seq = reply.get("audit_seq")
+        valid_seq = type(seq) is int and seq >= 1
+        return GateResult(
+            decision=decision,
+            reason_code=str(reply.get("reason_code", "unknown")),
+            approval_ref=f"psoperator:audit:{seq}" if valid_seq else None,
+        )
+
     def act(self, step: JourneyStep, obs: Observation) -> GateResult:
-        if step.risk == "T3":
+        if step.risk == "T3" or step.action.get("kind") == "upload":
             return GateResult("refused", "t3_hard_block")
         kind = step.action.get("kind")
         try:
             if kind == "navigate":
                 assert self._spec.target.base_url is not None
                 url = urljoin(self._spec.target.base_url, str(step.action.get("url", "/")))
+                refusal = self._check_origin(url)
+                if refusal:
+                    return GateResult("refused", refusal)
                 self._cdp.navigate(url)
                 return GateResult("approved", "t0_navigation")
-            if kind == "fill_form":
-                fields = step.action.get("fields") or {}
-                for selector, value in fields.items():
-                    ok = self._cdp.evaluate(
-                        "(() => { const el = document.querySelector("
-                        + json.dumps(selector)
-                        + "); if (!el) return false; el.value = "
-                        + json.dumps(str(value))
-                        + "; el.dispatchEvent(new Event('input', {bubbles:true}));"
-                        + " el.dispatchEvent(new Event('change', {bubbles:true})); return true; })()"
-                    )
-                    if not ok:
-                        return GateResult("refused", f"field_not_found:{selector}")
-                return GateResult("approved", "t1_form_fill")
-            if kind == "click":
-                return self._click(step)
-            if kind == "press_key":
-                key = str(step.action.get("key", "Enter"))
-                self._cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": key})
-                self._cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": key})
-                return GateResult("approved", "t1_key")
             if kind == "wait_for":
                 return GateResult("approved", "t0_wait")
+            if self._psoperator_bin is None:
+                return GateResult("refused", "psoperator_required_for_web_cdp_mutation")
+            live_url = obs.state.get("url")
+            if not isinstance(live_url, str) or not live_url:
+                return GateResult("outcome_unknown" if self._mutated else "refused", "missing_live_origin")
+            refusal = self._check_origin(live_url)
+            if refusal:
+                if self._mutated:
+                    return GateResult("outcome_unknown", refusal)
+                return GateResult("refused", refusal)
+            if kind == "fill_form":
+                last_ref: str | None = None
+                for index, fdef in enumerate(step.action["fields"]):
+                    if index > 0:
+                        obs = self.observe(step)
+                        mid_url = obs.state.get("url")
+                        mid_refusal = self._check_origin(mid_url) if isinstance(mid_url, str) and mid_url else "missing_live_origin"
+                        if mid_refusal:
+                            return GateResult("outcome_unknown", mid_refusal)
+                    role, name, value = fdef["role"], fdef["name"], fdef["value"]
+                    element_id = self._find_element(obs, role, name)
+                    if element_id is None:
+                        if index > 0:
+                            return GateResult("outcome_unknown", f"partial_form_fill_missing:{role}:{name}")
+                        return GateResult("refused", f"field_not_found:{role}:{name}")
+                    result = self._gate_call(
+                        obs, {"kind": "type", "target_element_id": element_id, "text": value}
+                    )
+                    if result.decision != "approved":
+                        if index > 0 and result.decision == "refused":
+                            return GateResult("outcome_unknown", f"partial_form_fill:{result.reason_code}")
+                        return result
+                    last_ref = result.approval_ref
+                self._mutated = True
+                return GateResult("approved", "psoperator_t2_form_fill", approval_ref=last_ref)
+            if kind in ("click", "download"):
+                role, name = str(step.action.get("role", "button")), str(step.action["name"])
+                element_id = self._find_element(obs, role, name)
+                if element_id is None:
+                    return GateResult("refused", f"element_not_found:{role}:{name}")
+                return self._gate_call(obs, {"kind": "click", "target_element_id": element_id})
+            if kind == "press_key":
+                element_id = (
+                    self._find_element(
+                        obs, str(step.action.get("role", "textbox")), str(step.action["name"])
+                    )
+                    if "name" in step.action
+                    else None
+                )
+                if element_id is None:
+                    return GateResult("refused", "press_key_requires_semantic_target")
+                return self._gate_call(
+                    obs,
+                    {
+                        "kind": "key",
+                        "target_element_id": element_id,
+                        "keys": [str(step.action.get("key", "Enter"))],
+                    },
+                )
         except CdpError as exc:
             return GateResult("outcome_unknown", f"cdp_transport_error:{exc}")
         return GateResult("refused", f"unsupported_action:{kind}")
-
-    def _click(self, step: JourneyStep) -> GateResult:
-        role = str(step.action.get("role", "button"))
-        name = str(step.action.get("name", ""))
-        # Locate by ARIA role + accessible name in one atomic page evaluation.
-        script = """
-        (() => {
-          const role = __ROLE__, name = __NAME__;
-          const tag = role === 'button' ? 'button, [role=button], input[type=submit]'
-                    : role === 'link' ? 'a[href], [role=link]' : '[role=' + role + ']';
-          const norm = s => (s || '').replace(/\\s+/g, ' ').trim();
-          const els = [...document.querySelectorAll(tag)];
-          const hit = els.find(e => norm(e.innerText || e.value || e.getAttribute('aria-label')) === name);
-          if (!hit) return false;
-          hit.click();
-          return true;
-        })()
-        """.replace("__ROLE__", json.dumps(role)).replace("__NAME__", json.dumps(name))
-        if not self._cdp.evaluate(script):
-            return GateResult("refused", f"element_not_found:{role}:{name}")
-        return GateResult("approved", "t2_instance_approval" if step.risk == "T2" else "t1_click")
 
     def close(self) -> None:
         self._cdp.close()
@@ -759,8 +921,16 @@ def run_journey(
     *,
     workspace: Path | None = None,
     vlm_judge: VlmJudge | None = None,
+    start_index: int = 0,
+    on_before_act: Callable[[int, JourneyStep], None] | None = None,
+    on_step_done: Callable[[int, JourneyStep, StepRecord], None] | None = None,
 ) -> JourneyRunResult:
-    """Execute a loaded journey step by step; stop at the first failed step."""
+    """Execute a loaded journey step by step; stop at the first failed step.
+
+    ``start_index`` skips A10-verified steps on an explicit resume (never
+    re-observing or re-executing them); ``on_step_done`` fires after each
+    executed step's outcome is known so the checkpoint store can commit it.
+    """
     ws = workspace if workspace is not None else getattr(adapter, "workspace", None)
     isolation = getattr(adapter, "isolation_root", None)
     records: list[StepRecord] = []
@@ -771,6 +941,20 @@ def run_journey(
     try:
         for index, step in enumerate(spec.steps):
             started = time.monotonic()
+            if index < start_index:
+                records.append(
+                    StepRecord(
+                        index=index,
+                        step_id=step.id,
+                        action=dict(step.action),
+                        risk=step.risk,
+                        locator_rung=_locator_rung(step.action),
+                        expected_state_hash=None,
+                        outcome=StepOutcome.MET,
+                        gatekeeper={"decision": "skipped", "reason_code": "verified_prior_checkpoint"},
+                    )
+                )
+                continue
             rec = StepRecord(
                 index=index,
                 step_id=step.id,
@@ -806,6 +990,8 @@ def run_journey(
                 rec.duration_ms = int((time.monotonic() - started) * 1000)
                 break
 
+            if on_before_act is not None:
+                on_before_act(index, step)
             gate = adapter.act(step, pre)
             rec.gatekeeper = {
                 "decision": gate.decision,
@@ -816,6 +1002,8 @@ def run_journey(
                 rec.outcome = StepOutcome(
                     gate.decision if gate.decision in StepOutcome._value2member_map_ else "refused"
                 )
+                if on_step_done is not None:
+                    on_step_done(index, step, rec)
                 rec.duration_ms = int((time.monotonic() - started) * 1000)
                 break
 
@@ -823,6 +1011,8 @@ def run_journey(
             rec.settle = settle_info
             if post is None or not settle_info["matched"]:
                 rec.outcome = StepOutcome.NO_VERDICT
+                if on_step_done is not None:
+                    on_step_done(index, step, rec)
                 rec.duration_ms = int((time.monotonic() - started) * 1000)
                 break
 
@@ -833,6 +1023,8 @@ def run_journey(
             rec.postconditions = _check_expectations(step, post, ws, isolation)
             if not all(c["ok"] for c in rec.postconditions):
                 rec.outcome = StepOutcome.NOT_MET
+                if on_step_done is not None:
+                    on_step_done(index, step, rec)
                 rec.duration_ms = int((time.monotonic() - started) * 1000)
                 break
 
@@ -861,6 +1053,11 @@ def run_journey(
             rec.outcome = StepOutcome.MET
             if rec.vlm is None or rec.vlm.get("verdict") == "met":
                 consecutive_vlm_failures = 0
+            if on_step_done is not None:
+                on_step_done(index, step, rec)
+            if rec.outcome is not StepOutcome.MET:
+                rec.duration_ms = int((time.monotonic() - started) * 1000)
+                break
             rec.duration_ms = int((time.monotonic() - started) * 1000)
     finally:
         adapter.close()

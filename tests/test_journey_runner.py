@@ -373,27 +373,124 @@ class TestCdpAdapter:
 
     def test_fill_form_missing_selector_refuses(self, tmp_path: Path):
         adapter, _ = self._adapter(tmp_path, [False])
+        adapter._psoperator_bin = "psoperator"
+        adapter._runner = lambda payload: {"decision": "approved", "reason_code": "executed"}
         step = _load(tmp_path, _spec_dict()).steps[0]
         step = type(step)(
-            **{**step.__dict__, "action": {"kind": "fill_form", "fields": {"[name=missing]": "x"}}}
+            **{
+                **step.__dict__,
+                "action": {"kind": "fill_form", "fields": [{"role": "textbox", "name": "Missing", "value": "x"}]},
+            }
         )
-        gate = adapter.act(step, Observation({}, None))
+        obs = Observation({"elements": [], "frame_id": 1, "observer_frame_hash": "a" * 64, "url": "http://127.0.0.1:4173/"}, None)
+        gate = adapter.act(step, obs)
         assert gate.decision == "refused"
         assert "field_not_found" in gate.reason_code
 
     def test_click_missing_element_refuses(self, tmp_path: Path):
         adapter, _ = self._adapter(tmp_path, [False])
-        step = _load(tmp_path, _spec_dict()).steps[1]
-        gate = adapter.act(step, Observation({}, None))
+        adapter._psoperator_bin = "psoperator"
+        obs = Observation({"elements": [], "frame_id": 1, "observer_frame_hash": "a" * 64, "url": "http://127.0.0.1:4173/"}, None)
+        gate = adapter.act(_load(tmp_path, _spec_dict()).steps[1], obs)
         assert gate.decision == "refused"
         assert "element_not_found" in gate.reason_code
+
+    def test_mutations_route_through_psoperator_without_direct_cdp_writes(self, tmp_path: Path):
+        adapter, calls = self._adapter(tmp_path, [])
+        sent = []
+        adapter._psoperator_bin = "psoperator"
+        adapter._runner = lambda payload: sent.append(payload) or {
+            "decision": "approved", "reason_code": "executed", "audit_seq": 7,
+        }
+        spec = _load(tmp_path, _spec_dict())
+        obs = Observation(
+            {
+                "elements": [
+                    {"id": "browser-0", "role": "button", "label": "button: Save"},
+                    {"id": "browser-1", "role": "textbox", "label": "textbox: Case"},
+                ],
+                "frame_id": 2,
+                "observer_frame_hash": "b" * 64,
+                "url": "http://127.0.0.1:4173/",
+            },
+            None,
+        )
+        click = type(spec.steps[1])(**{**spec.steps[1].__dict__, "action": {"kind": "click", "role": "button", "name": "Save"}})
+        assert adapter.act(click, obs).approval_ref == "psoperator:audit:7"
+        fill = type(spec.steps[1])(
+            **{**spec.steps[1].__dict__, "action": {"kind": "fill_form", "fields": [{"role": "textbox", "name": "Case", "value": "123"}]}}
+        )
+        assert adapter.act(fill, obs).decision == "approved"
+        assert [s["action"]["target_element_id"] for s in sent] == ["browser-0", "browser-1"]
+        assert not any(c[0] == "eval" for c in calls)
 
     def test_observe_wraps_non_dict_state_extractor_result(self, tmp_path: Path):
         adapter, _ = self._adapter(tmp_path, ["not-a-dict"])
         step = _load(tmp_path, _spec_dict()).steps[0]
         obs = adapter.observe(step)
-        assert obs.state == {"value": "not-a-dict"}
-        assert obs.frame_sha256 is not None
+        assert obs.state["value"] == "not-a-dict" and obs.frame_sha256 is not None
+
+
+def test_run_checked_checkpoints_begin_complete_and_resume_guards(tmp_path: Path):
+    from types import SimpleNamespace
+
+    CheckpointStore = pytest.importorskip("psoperator.runtime.checkpoints").CheckpointStore
+
+    from dx.cmd_verify_journey import _run_checked
+
+    spec = _load(
+        tmp_path,
+        {
+            "version": 2, "id": "cp-proof", "title": "Checkpoint proof", "role_owner": "sdet",
+            "target": {"surface": "web_cdp", "base_url": "http://127.0.0.1:4173"},
+            "steps": [
+                {"id": "nav", "risk": "T0", "action": {"kind": "navigate", "url": "/"}},
+                {"id": "go", "risk": "T1", "action": {"kind": "click", "role": "button", "name": "Go"}, "expect_state": {"ok": True}},
+            ],
+        },
+    )
+    store = CheckpointStore(tmp_path / "cp.db")
+
+    class _Adapter:
+        surface = "web_cdp"
+        workspace = None
+
+        def __init__(self):
+            self.acted = []
+
+        def observe(self, step):
+            return Observation({"ok": True}, None)
+
+        def act(self, step, obs):
+            self.acted.append(step.id)
+            return GateResult("approved", "ok", approval_ref="psoperator:audit:42" if step.id == "go" else None)
+
+        def close(self):
+            pass
+
+    adapter = _Adapter()
+    args = SimpleNamespace(resume=None, checkpoint_db=str(tmp_path / "cp.db"), json=True)
+    result = _run_checked(args, spec, adapter, None)
+    assert result.passed and adapter.acted == ["nav", "go"]
+    assert store.get_run(args.checkpoint_run_id).status == "completed"
+
+    adapter2 = _Adapter()
+    run2 = store.start_run(spec.sha256, [s.id for s in spec.steps])
+    store.begin_step(run2, 0, "nav")
+    store.complete_step(run2, 0, status="skipped")
+    store.begin_step(run2, 1, "go")
+    store.complete_step(run2, 1, status="verified", audit_seq=9)
+    args2 = SimpleNamespace(resume=run2, checkpoint_db=str(tmp_path / "cp.db"), json=True)
+    resumed = _run_checked(args2, spec, adapter2, None)
+    assert resumed.passed and adapter2.acted == [] and args2.resumed_from_step == 2
+
+    bad_hash = spec.path.with_name("other.yaml")
+    bad_hash.write_text(spec.raw_text + "\n# changed\n")
+    from dx.journey_spec import load_journey_spec
+    other = load_journey_spec(bad_hash)
+    with pytest.raises(SystemExit) as exit2:
+        _run_checked(SimpleNamespace(resume=run2, checkpoint_db=str(tmp_path / "cp.db"), json=True), other, adapter2, None)
+    assert exit2.value.code == 2
 
 
 class TestJourneyCliRefusals:
@@ -770,3 +867,38 @@ steps:
         )
         checks = _check_expectations(step, Observation({"alert": "ok"}, None))
         assert checks[0]["ok"] is False
+
+
+def test_run_journey_resume_skips_verified_steps_without_reexecuting(tmp_path: Path):
+    from dx.journey_runner import StepOutcome, run_journey
+
+    data = _spec_dict()
+    data["steps"] = [
+        {"id": "one", "risk": "T0", "action": {"kind": "navigate", "url": "/"}},
+        {"id": "two", "risk": "T0", "action": {"kind": "navigate", "url": "/"}},
+    ]
+    spec = _load(tmp_path, data)
+
+    class _Adapter:
+        surface = "web_cdp"
+        workspace = None
+
+        def __init__(self):
+            self.acted = []
+
+        def observe(self, step):
+            return Observation({}, None)
+
+        def act(self, step, obs):
+            self.acted.append(step.id)
+            return GateResult("approved", "ok")
+
+        def close(self):
+            pass
+
+    adapter = _Adapter()
+    seen = []
+    result = run_journey(spec, adapter, start_index=1, on_step_done=lambda i, s, r: seen.append(i))
+    assert result.passed and result.verdict is StepOutcome.MET
+    assert adapter.acted == ["two"] and seen == [1]
+    assert result.steps[0].gatekeeper["decision"] == "skipped"

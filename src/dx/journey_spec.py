@@ -13,6 +13,10 @@ is touched.
 from __future__ import annotations
 
 import hashlib
+import json
+import math
+import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,9 +27,13 @@ import yaml
 SUPPORTED_VERSION = 2
 SURFACES = ("web_cdp", "windows_uia", "windows_fixture")
 RISK_TIERS = ("T0", "T1", "T2", "T3")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_PROBE_VERDICTS = frozenset({"api-exists", "assisted-only", "headed-ok", "headless-ok"})
 
 _ACTION_KINDS: dict[str, frozenset[str]] = {
-    "web_cdp": frozenset({"navigate", "click", "fill_form", "press_key", "wait_for"}),
+    "web_cdp": frozenset(
+        {"navigate", "click", "fill_form", "press_key", "wait_for", "download", "upload"}
+    ),
     "windows_uia": frozenset({"click_uia", "fill_uia", "press_key", "wait_for", "assert_env"}),
     "windows_fixture": frozenset(
         {
@@ -39,7 +47,16 @@ _ACTION_KINDS: dict[str, frozenset[str]] = {
     ),
 }
 _MUTATING_KINDS = frozenset(
-    {"click", "fill_form", "press_key", "click_uia", "fill_uia", "drop_download_fixture"}
+    {
+        "click",
+        "fill_form",
+        "press_key",
+        "download",
+        "upload",
+        "click_uia",
+        "fill_uia",
+        "drop_download_fixture",
+    }
 )
 _IDEMPOTENCY_MODES = frozenset({"verify_before_resubmit"})
 
@@ -74,6 +91,8 @@ class JourneyTarget:
     viewport: tuple[int, int] | None
     observer_attestation: str
     options: dict[str, Any]
+    transport_probe_sha256: str | None = None
+    transport_probe: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -179,7 +198,91 @@ def _str_tuple(value: Any, where: str) -> tuple[str, ...]:
     return tuple(value)
 
 
-def _parse_target(raw: dict[str, Any]) -> JourneyTarget:
+def canonical_web_origin(url: str) -> str:
+    """Strict WHATWG-aligned origin check for browser journeys (no userinfo/backslashes)."""
+    if not isinstance(url, str) or not 1 <= len(url) <= 2048 or "\\" in url or any(
+        ord(c) < 0x21 or ord(c) > 0x7E for c in url
+    ):
+        raise JourneySpecError("invalid or non-ASCII browser URL")
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or "@" in parsed.netloc or parsed.username or parsed.password:
+        raise JourneySpecError("browser URL must be http(s) without userinfo")
+    host = (parsed.hostname or "").lower()
+    if not host or host.endswith(".") or "%" in host:
+        raise JourneySpecError("invalid browser hostname")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise JourneySpecError("invalid browser port") from exc
+    if port is not None and not 1 <= port <= 65535:
+        raise JourneySpecError("browser port must be in 1..65535")
+    if ":" in host:
+        host = f"[{host}]"
+    default = 80 if parsed.scheme == "http" else 443
+    return f"{parsed.scheme}://{host}" if port in (None, default) else f"{parsed.scheme}://{host}:{port}"
+
+
+def _load_transport_probe(raw: Any, base_url: str, spec_dir: Path) -> tuple[str, dict[str, Any]]:
+    if not isinstance(raw, str) or not raw.strip():
+        raise JourneySpecError("target.transport_probe: expected a path to an A9 probe JSON file")
+    path = Path(raw)
+    if not path.is_absolute():
+        path = spec_dir / path
+    try:
+        data = _require_mapping(json.loads(path.read_text(encoding="utf-8")), "transport_probe")
+        _check_keys(
+            data,
+            frozenset(
+                {
+                    "version",
+                    "origin",
+                    "verdict",
+                    "probed_at",
+                    "ttl_days",
+                    "probe_evidence_sha256",
+                    "allowed_origins",
+                }
+            ),
+            "transport_probe",
+        )
+        if type(data.get("version")) is not int or data.get("version") != 1 or data.get("verdict") not in ("headed-ok", "headless-ok"):
+            raise JourneySpecError(
+                "transport_probe: verdict must be headed-ok or headless-ok for automated CDP "
+                "(assisted-only and api-exists refuse automated browser launch)"
+            )
+        probed_at, ttl_days = data.get("probed_at"), data.get("ttl_days")
+        if (
+            isinstance(probed_at, bool)
+            or not isinstance(probed_at, (int, float))
+            or not math.isfinite(probed_at)
+            or not 0 <= probed_at <= time.time() + 60
+            or isinstance(ttl_days, bool)
+            or not isinstance(ttl_days, (int, float))
+            or not 0 < ttl_days <= 90
+        ):
+            raise JourneySpecError("transport_probe: invalid probed_at or ttl_days")
+        if not isinstance(data.get("probe_evidence_sha256"), str) or not re.fullmatch(
+            r"[0-9a-f]{64}", data["probe_evidence_sha256"]
+        ):
+            raise JourneySpecError("transport_probe: invalid probe_evidence_sha256")
+        extras = data.get("allowed_origins", [])
+        if not isinstance(extras, list) or not all(isinstance(o, str) for o in extras):
+            raise JourneySpecError("transport_probe.allowed_origins: expected a list of origins")
+        data["allowed_origins"] = [canonical_web_origin(o) for o in extras]
+        data["origin"] = canonical_web_origin(str(data.get("origin")))
+        if data["origin"] != canonical_web_origin(base_url):
+            raise JourneySpecError("transport_probe.origin does not match base_url origin")
+        if time.time() > probed_at + ttl_days * 86_400:
+            raise JourneySpecError("transport_probe: probe has expired")
+    except OSError as exc:
+        raise JourneySpecError(f"cannot read target.transport_probe {path}: {exc}") from exc
+    except ValueError as exc:
+        raise JourneySpecError(f"invalid target.transport_probe JSON: {exc}") from exc
+    canonical = json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest(), data
+
+
+def _parse_target(raw: dict[str, Any], spec_dir: Path) -> JourneyTarget:
     allowed = frozenset(
         {
             "surface",
@@ -193,6 +296,7 @@ def _parse_target(raw: dict[str, Any]) -> JourneyTarget:
             "webview_window_class",
             "isolation",
             "fixtures",
+            "transport_probe",
         }
     )
     _check_keys(raw, allowed, "target")
@@ -220,6 +324,7 @@ def _parse_target(raw: dict[str, Any]) -> JourneyTarget:
         parsed = urlparse(base_url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise JourneySpecError(f"target.base_url: expected an http(s) URL, got {base_url!r}")
+        canonical_web_origin(base_url)
     elif base_url is not None and not isinstance(base_url, str):
         raise JourneySpecError("target.base_url: expected a string")
 
@@ -244,12 +349,18 @@ def _parse_target(raw: dict[str, Any]) -> JourneyTarget:
         for k, v in raw.items()
         if k not in ("surface", "base_url", "viewport", "observer_attestation")
     }
+    probe_sha: str | None = None
+    probe_data: dict[str, Any] | None = None
+    if surface == "web_cdp" and "transport_probe" in raw and base_url is not None:
+        probe_sha, probe_data = _load_transport_probe(raw["transport_probe"], base_url, spec_dir)
     return JourneyTarget(
         surface=surface,
         base_url=base_url if isinstance(base_url, str) else None,
         viewport=viewport,
         observer_attestation=observer,
         options=options,
+        transport_probe_sha256=probe_sha,
+        transport_probe=probe_data,
     )
 
 
@@ -352,6 +463,45 @@ def _parse_step(raw: Any, index: int, surface: str) -> JourneyStep:
         _require_str(action, "name", f"{where}.action")
         if not isinstance(action.get("equals"), str):
             raise JourneySpecError(f"{where}.action.equals: expected a string")
+    if surface == "web_cdp":
+        _check_keys(
+            action,
+            {
+                "navigate": frozenset({"kind", "url"}),
+                "wait_for": frozenset({"kind", "role", "name", "timeout_ms"}),
+                "click": frozenset({"kind", "role", "name"}),
+                "download": frozenset({"kind", "role", "name", "save_dir"}),
+                "upload": frozenset({"kind", "role", "name"}),
+                "fill_form": frozenset({"kind", "fields"}),
+                "press_key": frozenset({"kind", "role", "name", "key"}),
+            }[kind],
+            f"{where}.action",
+        )
+        if kind == "fill_form":
+            fields = action.get("fields")
+            if not isinstance(fields, list) or not fields:
+                raise JourneySpecError(
+                    f"{where}.action.fields: expected a list of semantic {{role, name, value}} objects "
+                    "(CSS selectors are not allowed on mutating web_cdp steps)"
+                )
+            for fi, field in enumerate(fields):
+                fmap = _require_mapping(field, f"{where}.action.fields[{fi}]")
+                _check_keys(
+                    fmap, frozenset({"role", "name", "value"}), f"{where}.action.fields[{fi}]"
+                )
+                if _require_str(fmap, "role", f"{where}.action.fields[{fi}]") not in (
+                    "textbox", "combobox", "checkbox", "radio",
+                ):
+                    raise JourneySpecError(f"{where}.action.fields[{fi}].role: unsupported fill role")
+                _require_str(fmap, "name", f"{where}.action.fields[{fi}]")
+                if not isinstance(fmap.get("value"), str):
+                    raise JourneySpecError(f"{where}.action.fields[{fi}].value: expected a string")
+        elif kind in ("click", "download", "press_key"):
+            _require_str(action, "name", f"{where}.action")
+            if action.get("role", "button") not in (
+                "button", "link", "tab", "menuitem", "checkbox", "radio", "textbox", "combobox",
+            ):
+                raise JourneySpecError(f"{where}.action.role: unsupported semantic role")
     risk = _require_str(data, "risk", where)
     if risk not in RISK_TIERS:
         raise JourneySpecError(f"{where}.risk: expected one of {RISK_TIERS}, got {risk!r}")
@@ -514,11 +664,17 @@ def load_journey_spec(path: Path) -> JourneySpec:
         raise JourneySpecError(
             f"{path.name}: unsupported version {version!r}; expected {SUPPORTED_VERSION}"
         )
-    target = _parse_target(_require_mapping(root.get("target"), "target"))
+    target = _parse_target(_require_mapping(root.get("target"), "target"), path.parent)
     raw_steps = root.get("steps")
     if not isinstance(raw_steps, list) or not raw_steps:
         raise JourneySpecError("steps: expected a non-empty list")
     steps = tuple(_parse_step(s, i, target.surface) for i, s in enumerate(raw_steps))
+    if target.surface == "web_cdp" and target.transport_probe is None:
+        host = (urlparse(target.base_url or "").hostname or "").lower()
+        if host not in _LOOPBACK_HOSTS and any(s.action["kind"] in _MUTATING_KINDS for s in steps):
+            raise JourneySpecError(
+                "target.transport_probe is required for mutating web_cdp journeys on non-loopback origins"
+            )
     ids = [s.id for s in steps]
     if len(set(ids)) != len(ids):
         raise JourneySpecError("steps: step ids must be unique")
