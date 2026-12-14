@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -178,8 +179,8 @@ class TestMutatingPostconditionGuard:
         "action",
         [
             {"kind": "click", "role": "button", "name": "Go"},
-            {"kind": "fill_form", "fields": {"[name=x]": "1"}},
-            {"kind": "press_key", "key": "Enter"},
+            {"kind": "fill_form", "fields": [{"role": "textbox", "name": "X", "value": "1"}]},
+            {"kind": "press_key", "role": "textbox", "name": "X", "key": "Enter"},
         ],
     )
     def test_mutating_web_steps_without_postconditions_rejected(self, tmp_path, action, risk):
@@ -273,6 +274,40 @@ class TestMutatingPostconditionGuard:
         data = _valid_web()
         data["steps"] = [
             {"id": "open", "action": {"kind": "navigate", "url": "/matters/new"}, "risk": "T0"},
-            {"id": "wait", "action": {"kind": "wait_for", "selector": "#ok"}, "risk": "T1"},
+            {"id": "wait", "action": {"kind": "wait_for", "role": "textbox", "name": "OK"}, "risk": "T1"},
         ]
         assert len(load_journey_spec(_write(tmp_path, data)).steps) == 2
+
+
+class TestBrowserTransportProbeAndSemanticLocators:
+    def test_css_fill_form_rejected_and_semantic_accepted(self, tmp_path: Path):
+        data = _valid_web()
+        data["steps"] = [{
+            "id": "fill", "risk": "T2",
+            "action": {"kind": "fill_form", "fields": {"#case": "1"}},
+            "expect_state": {"ok": True},
+        }]
+        with pytest.raises(JourneySpecError, match="CSS selectors are not allowed"):
+            load_journey_spec(_write(tmp_path, data))
+        data["steps"][0]["action"]["fields"] = [{"role": "textbox", "name": "Case", "value": "1"}]
+        assert load_journey_spec(_write(tmp_path, data)).steps[0].action["fields"][0]["name"] == "Case"
+
+    def test_non_loopback_mutating_web_requires_unexpired_matching_probe(self, tmp_path: Path):
+        import time
+
+        data = _valid_web()
+        data["target"]["base_url"] = "https://portal.example"
+        with pytest.raises(JourneySpecError, match="transport_probe is required"):
+            load_journey_spec(_write(tmp_path, data))
+        probe = {
+            "version": 1, "origin": "https://portal.example", "verdict": "headed-ok",
+            "probed_at": time.time(), "ttl_days": 1.0, "probe_evidence_sha256": "c" * 64,
+        }
+        (tmp_path / "probe.json").write_text(json.dumps(probe))
+        data["target"]["transport_probe"] = "probe.json"
+        spec = load_journey_spec(_write(tmp_path, data))
+        assert spec.target.transport_probe_sha256 and len(spec.target.transport_probe_sha256) == 64
+        probe["origin"] = "https://other.example"
+        (tmp_path / "probe.json").write_text(json.dumps(probe))
+        with pytest.raises(JourneySpecError, match="does not match base_url origin"):
+            load_journey_spec(_write(tmp_path, data))

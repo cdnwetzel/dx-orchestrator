@@ -7,6 +7,20 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Gatekeeper-routed `web_cdp` journeys with A9 transport probes and A10
+  explicit resume.** Mutating `web_cdp` steps (`click`, `fill_form`,
+  `press_key`, `download`) now route through `psoperator journey-step
+  --browser-cdp-port` using semantic `role` + `name` locators instead of
+  in-process CDP `evaluate` or raw key dispatch (fail closed if `psoperator`
+  is unavailable; `upload`/T3 steps hard-block). `target.transport_probe`
+  requires a valid A9 probe JSON for mutating non-loopback origins and binds
+  `transport_probe_sha256` into the v2 bundle. `--resume RUN_ID` /
+  `--checkpoint-db` use `psoperator`'s A10 SQLite store so verified steps are
+  skipped (never re-executed) and ambiguous `running`/`outcome_unknown` steps
+  block resume.
+
 ### Changed
 
 - **`dx.gui_verification.v2` boundary policy for browser actuation.** States

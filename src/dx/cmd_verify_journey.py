@@ -39,10 +39,12 @@ from .journey_runner import (
     JourneyAdapter,
     JourneyRunResult,
     PsoperatorAdapter,
+    StepOutcome,
+    StepRecord,
     VlmJudge,
     run_journey,
 )
-from .journey_spec import JourneySpec, JourneySpecError, load_journey_spec
+from .journey_spec import JourneySpec, JourneySpecError, JourneyStep, load_journey_spec
 
 DEFAULT_CDP_PORT = 9222
 
@@ -81,6 +83,16 @@ def register_journey_arguments(parser: argparse.ArgumentParser) -> None:
         help="Ledger repo path: append an EVIDENCE row binding the v2 bundle digest "
         "before the human signs the merge approval",
     )
+    parser.add_argument(
+        "--resume",
+        metavar="RUN_ID",
+        help="Explicitly resume a checkpointed run (never inferred); refuses on hash mismatch or ambiguous steps",
+    )
+    parser.add_argument(
+        "--checkpoint-db",
+        type=str,
+        help="SQLite checkpoint store path (default: alongside the journey YAML)",
+    )
 
 
 def _build_adapter(
@@ -103,7 +115,13 @@ def _build_adapter(
         return FixtureAdapter(root, fixtures_dir, isolation_root), root, cleanup
     if surface == "web_cdp":
         cdp = CdpSession.attach("127.0.0.1", args.cdp_port, timeout_s=min(timeout_s, 15.0))
-        return CdpAdapter(cdp, spec, timeout_s), None, None
+        return (
+            CdpAdapter(
+                cdp, spec, timeout_s, psoperator_bin=args.psoperator_bin, cdp_port=args.cdp_port
+            ),
+            None,
+            None,
+        )
     webview_class = (
         spec.target.options.get("webview_window_class", "Tauri Window")
         if spec.target.options.get("uia_provider") == "webview2"
@@ -207,12 +225,7 @@ def run_journey_command(args: argparse.Namespace) -> None:
         sys.exit(EXIT_NO_VERDICT)
 
     try:
-        result = run_journey(
-            spec,
-            adapter,
-            workspace=workspace,
-            vlm_judge=_make_vlm_judge(args) if spec.budgets.vlms_max > 0 else None,
-        )
+        result = _run_checked(args, spec, adapter, workspace)
         bundle = _write_bundle(args, root, spec, spec_path, result, workspace, observer)
         new_head: str | None = None
         if args.bind_ledger and result.passed:
@@ -234,6 +247,87 @@ def run_journey_command(args: argparse.Namespace) -> None:
 
     _print_summary(args, spec, result, bundle, new_head)
     sys.exit(result.exit_code)
+
+
+def _run_checked(
+    args: argparse.Namespace,
+    spec: JourneySpec,
+    adapter: JourneyAdapter,
+    workspace: Path | None,
+) -> JourneyRunResult:
+    """Run a journey with optional A10 crash-safe SQLite checkpoints and explicit resume."""
+    resume_id = getattr(args, "resume", None)
+    db_arg = getattr(args, "checkpoint_db", None)
+    if not resume_id and not db_arg:
+        return run_journey(
+            spec,
+            adapter,
+            workspace=workspace,
+            vlm_judge=_make_vlm_judge(args) if spec.budgets.vlms_max > 0 else None,
+        )
+    try:
+        from psoperator.runtime.checkpoints import CheckpointError, CheckpointStore
+    except ImportError:
+        _emit_error(args, "checkpoints/--resume require psoperator with A10 support installed")
+        sys.exit(EXIT_NO_VERDICT)
+    from .journey_spec import _MUTATING_KINDS
+
+    store = CheckpointStore(
+        Path(db_arg).expanduser() if db_arg else spec.path.with_suffix(".checkpoints.db")
+    )
+    try:
+        if resume_id:
+            session_cm = store.open_run(resume_id, spec.sha256, resume=True)
+        else:
+            session_cm = store.open_run(
+                store.start_run(spec.sha256, [s.id for s in spec.steps]), spec.sha256
+            )
+        with session_cm as session:
+            args.checkpoint_run_id = session.run_id
+            start = session.plan.next_index
+            args.resumed_from_step = start if resume_id else 0
+            if start >= len(spec.steps):
+                session.finish_run("completed")
+                return run_journey(spec, adapter, workspace=workspace, start_index=start)
+
+            def _before(index: int, step: JourneyStep) -> None:
+                session.begin_step(index, step.id)
+
+            def _done(index: int, step: JourneyStep, rec: StepRecord) -> None:
+                ref = (rec.gatekeeper or {}).get("approval_ref") or ""
+                raw_seq = ref.rsplit(":", 1)[1] if ref.startswith("psoperator:audit:") else ""
+                seq = int(raw_seq) if raw_seq.isdigit() and int(raw_seq) >= 1 else None
+                is_mutating = step.action["kind"] in _MUTATING_KINDS
+                if rec.outcome is StepOutcome.MET and seq is not None:
+                    session.complete_step(index, status="verified", audit_seq=seq)
+                elif rec.outcome is StepOutcome.MET and not is_mutating:
+                    session.complete_step(index, status="skipped")
+                elif rec.outcome is StepOutcome.REFUSED:
+                    session.complete_step(index, status="failed")
+                    session.finish_run("halted")
+                else:
+                    if rec.outcome is not StepOutcome.OUTCOME_UNKNOWN and is_mutating:
+                        rec.outcome = StepOutcome.OUTCOME_UNKNOWN
+                    session.complete_step(index, status="outcome_unknown")
+                    session.finish_run("halted")
+
+            result = run_journey(
+                spec,
+                adapter,
+                workspace=workspace,
+                vlm_judge=_make_vlm_judge(args) if spec.budgets.vlms_max > 0 else None,
+                start_index=start,
+                on_before_act=_before,
+                on_step_done=_done,
+            )
+            if result.passed:
+                session.finish_run("completed")
+            elif store.get_run(session.run_id).status in ("running", "resuming"):
+                session.finish_run("halted")
+            return result
+    except CheckpointError as exc:
+        _emit_error(args, f"checkpoint refusal (exit {exc.exit_code}): {exc}")
+        sys.exit(exc.exit_code)
 
 
 def _write_bundle(
@@ -289,6 +383,9 @@ def _write_bundle(
                 "workspace": str(workspace) if workspace else None,
                 "cdp_port": args.cdp_port if spec.target.surface == "web_cdp" else None,
                 "viewport": list(spec.target.viewport) if spec.target.viewport else None,
+                "transport_probe_sha256": spec.target.transport_probe_sha256,
+                "checkpoint_run_id": getattr(args, "checkpoint_run_id", None),
+                "resumed_from_step": getattr(args, "resumed_from_step", None),
             },
             "observer": observer,
             "artifacts": {
@@ -305,7 +402,7 @@ def _write_bundle(
 
 
 def _emit_error(args: argparse.Namespace, message: str) -> None:
-    if args.json:
+    if getattr(args, "json", False):
         print(json.dumps({"passed": False, "error": message}))
     else:
         print(f"❌ {message}", file=sys.stderr)
