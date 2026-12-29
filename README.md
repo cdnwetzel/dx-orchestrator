@@ -40,7 +40,7 @@ so every way the gate *fails* can be reproduced. It attests to no real work.
 Point `DX_LEDGER_REPO`, or `ledger.repo` in the manifest, at your own ledger to
 gate real merges.
 
-The test suite is the part built to be evaluated from outside: 1453 tests
+The test suite is the part built to be evaluated from outside: 1467 tests
 collected — all pass in a full local run with psoperator and Pillow installed;
 without them those tests skip (CI installs them), and the count-claim
 check itself stands down unless the invocation is exactly `pytest tests` —
@@ -94,6 +94,8 @@ walkthrough from a clean box to a real code-generation task.
 | `dx tier` | Which approval a task's candidate needs (`single-reviewer`, `two-human`, `control-plane`) and who may sign — the merge gate's decision, read-only (`--json`) |
 | `dx learn` | Continuous improvement, recommend-only: `run` reads pxx runs, the verified ledger, the psoperator audit chain and review manifests and ranks proposals; `queue`/`show`; a named human `accept`s (→ a dx task spec) or `reject`s; `link` names the implementing task; `efficacy` reports the observed before/after change in the metric fixed when it was proposed (correlational, not causal); `recover` completes or precisely refuses an interrupted store transaction. Never writes to the ledger; see `docs/learn.md` |
 | `dx verify-gui` | Capture screen (SSH or PSOperator observer) → check with a VLM → write a `dx.gui_verification.v1` bundle; or with `--journey <spec>`, run a closed-loop multi-step journey (`web_cdp` over loopback CDP, `windows_fixture` offline workspace, or `windows_uia` via PSOperator) → write a `dx.gui_verification.v2` bundle (`--source-head <sha> --bind-ledger <repo>` binds an `EVIDENCE` row before signing) |
+
+| `dx runner status\|stop <role>` | Inspect or stop a dx-managed per-role llama-server — started by `dx run` when the role's manifest entry has a `runner:` block (dedicated inference process with receipted flags, e.g. the weasel `-ngl 46 --n-cpu-moe 48` MoE split); dx owns only `--port`/`--host` and the lifecycle, never kills a port it does not own |
 
 Exit codes: `0` success, `1` error or gate failure, `2` Anchored role refused, `3` the task itself failed, `4` the task finished but the checkout is parked on its task branch (branch mode; a person returns it). For `dx verify-gui --journey` specifically: `0` all steps `met`, `1` a postcondition `not_met` or the gatekeeper `refused` the action, `2` config/adapter error or settle timeout, and `3` `outcome_unknown` (a mutating response was lost after dispatch — never auto-resubmitted).
 
@@ -212,6 +214,7 @@ file ends up saying what actually runs.
 | --- | --- |
 | `DX_CONFIG` | Path to the hardware manifest |
 | `DX_ROLES_PATH` | Role-card directory (also settable as `roles_path:` in the manifest) |
+| `DX_STATE_DIR` | Where runner state and logs live (default `~/.local/state/dx/runners`) — also the test hook that keeps the runner suite hermetic |
 | `DX_EVIDENCE_DIR` | Where evidence bundles are written (default `~/.local/state/dx/evidence`) |
 | `DX_LEDGER_REPO` | Path to a ledger repo — set this to your own operational ledger; the default is the public reference one (also settable as `ledger.repo` in the manifest, which survives the shell it was typed in) |
 | `git config dx.ledgerRemote <remote>` (in the ledger clone) | Makes the clone one writer of a SHARED chain: every write fast-forwards from that remote first and pushes after; a failed push records nothing (the row is kept under `refs/dx/unpublished/`). Unset: single writer, no network. Point every writer at one hub, never at another writer's working repo |

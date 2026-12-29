@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from ._argtypes import SubParsers
@@ -46,6 +47,7 @@ from .role_registry import failed_slug, get_parse_failures, get_role, load_regis
 from .role_validate import validate_card
 from .run_facts import ReviewRequest, settle_fact
 from .run_facts import collect as collect_run_facts
+from .runner_manager import ensure_runner
 from .salvage import find_run_dir, report, salvage_discarded_work
 from .seed import Seed, SeedError, seed_from_patch
 from .task_branch import (
@@ -83,6 +85,27 @@ def _git(scope: str, *args: str) -> str | None:
     except (OSError, subprocess.TimeoutExpired):
         return None
     return result.stdout if result.returncode == 0 else None
+
+
+def _maybe_start_runner(slug: str, route: RoleRoute) -> RoleRoute:
+    """If the role declares a ``runner:``, ensure the process is live.
+
+    Returns a route whose endpoint is the runner's loopback port. Announces
+    on stderr — dx managing a process the manifest did not obviously imply
+    must never be silent (same rule as the /v1 correction above). Identity
+    when ``route.runner`` is None: pxx keeps talking to the manifest endpoint.
+    """
+    if route.runner is None:
+        return route
+    endpoint = ensure_runner(slug, route.runner)
+    print(
+        f"ℹ️  runner: routing {slug} through a dx-managed llama-server at "
+        f"{endpoint} (manifest runner block; `dx runner stop {slug}` tears "
+        f"it down, `dx runner status {slug}` inspects it).",
+        file=sys.stderr,
+        flush=True,
+    )
+    return replace(route, endpoint=endpoint)
 
 
 def _pxx_env(route: RoleRoute) -> dict[str, str]:
@@ -720,9 +743,12 @@ def cmd_run(args: argparse.Namespace) -> None:
                 file=sys.stderr,
                 flush=True,
             )
+        route = _maybe_start_runner(args.required_role, route)
     except FileNotFoundError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(EXIT_ERROR)
+    # ConfigError and RunnerError (operator-input family) propagate to
+    # cli.main's one-line ❌ handler, like every other manifest problem.
 
     # Read ONCE, here, and never again after the run: the bundle records what
     # dx sent, not what the manifest says afterwards.

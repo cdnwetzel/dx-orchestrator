@@ -31,6 +31,35 @@ def _as_mapping(value: object, what: str, path: Path) -> dict[str, Any]:
 
 
 @dataclass
+class RunnerSpec:
+    """A per-role dedicated inference process dx spawns and owns.
+
+    Born from the weasel bench (2026-12-28): ollama's auto offload leaves
+    ~20% of a small-VRAM MoE box on the table, and the tuned alternative
+    (``-ngl 46 --n-cpu-moe 48`` for a 30B-A3B on a 4 GB card) only exists as
+    explicit llama.cpp flags. The receipt lives in the manifest next to the
+    role that depends on it, so the tuning travels with the routing decision
+    instead of rotting in a notes file.
+
+    dx owns two things and only two things: the ``--port``/``--host`` it
+    injects, and the process lifecycle (state under ``~/.local/state/dx/
+    runners/``). Everything else — quant file, layer split, cache types — is
+    the operator's ``args``, passed through uninterpreted. dx never guesses
+    at what a good split is; it reads the receipt you wrote.
+    """
+
+    binary: str
+    args: tuple[str, ...]
+    env: dict[str, str]
+    port: int
+    startup_s: float = 300.0
+
+    @property
+    def endpoint(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+
+@dataclass
 class RoleRoute:
     endpoint: str
     model: str | None = None
@@ -46,6 +75,10 @@ class RoleRoute:
     #: the right answer there -- keep-alive would mean holding memory the box
     #: does not have. None leaves pxx's own default (120s) alone.
     timeout_s: float | None = None
+    #: A dedicated llama-server process for this role, or None to use the
+    #: endpoint as-is (the default; most roles route to an already-serving
+    #: daemon like labrouter).
+    runner: RunnerSpec | None = None
 
 
 DEFAULT_CONFIG_PATH = Path("~/.config/dx/hardware_manifest.yml").expanduser()
@@ -161,6 +194,100 @@ def get_route_for_role(role_slug: str) -> RoleRoute:
         provider=role_cfg.get("provider") or default_provider,
         endpoint_raw=configured if corrected else None,
         timeout_s=timeout_s,
+        runner=_parse_runner(role_slug, role_cfg, path),
+    )
+
+
+def _parse_runner(slug: str, role_cfg: dict[str, Any], path: Path) -> RunnerSpec | None:
+    """Validate ``roles.<slug>.runner`` or raise ConfigError.
+
+    The manifest is hand-edited and the runner block spawns a process, so a
+    malformed block is refused at read time rather than halfway through a run
+    with a half-started server. Fail-closed on every ambiguity; there is no
+    default worth guessing.
+    """
+    raw = role_cfg.get("runner")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ConfigError(
+            f"{path}: roles.{slug}.runner must be a mapping "
+            f"(binary/args/env/port), found {type(raw).__name__}."
+        )
+    rtype = raw.get("type", "llama-server")
+    if rtype != "llama-server":
+        raise ConfigError(
+            f"{path}: roles.{slug}.runner.type {rtype!r} is not supported. "
+            f"Only 'llama-server' is implemented; an unknown runner type is "
+            f"refused rather than silently treated as something else."
+        )
+    binary = raw.get("binary")
+    if not isinstance(binary, str) or not binary.strip():
+        raise ConfigError(
+            f"{path}: roles.{slug}.runner.binary is required "
+            f"(path to the llama-server binary)."
+        )
+    raw_args = raw.get("args", [])
+    if not isinstance(raw_args, list) or not all(isinstance(a, (str, int, float)) for a in raw_args):
+        raise ConfigError(
+            f"{path}: roles.{slug}.runner.args must be a list of strings "
+            f"(e.g. [\"-c\", \"2048\", \"--n-cpu-moe\", \"48\"])."
+        )
+    args = tuple(str(a) for a in raw_args)
+    for owned in ("--port", "--host"):
+        if owned in args:
+            raise ConfigError(
+                f"{path}: roles.{slug}.runner.args contains {owned} — dx owns "
+                f"the bind address (it must point pxx at a loopback port it "
+                f"chose). Remove {owned} from args; set port: instead."
+            )
+    raw_env = _as_mapping(raw.get("env"), f"roles.{slug}.runner.env", path)
+    env: dict[str, str] = {}
+    for key, value in raw_env.items():
+        if not isinstance(key, str) or not isinstance(value, (str, int, float)):
+            raise ConfigError(
+                f"{path}: roles.{slug}.runner.env values must be strings; "
+                f"{key!r}={value!r} is not."
+            )
+        env[str(key)] = str(value)
+
+    raw_port = raw.get("port")
+    if isinstance(raw_port, bool):
+        raise ConfigError(
+            f"{path}: roles.{slug}.runner.port must be an integer, "
+            f"found {raw_port!r}."
+        )
+    try:
+        port = int(str(raw_port))
+    except (TypeError, ValueError):
+        raise ConfigError(
+            f"{path}: roles.{slug}.runner.port must be an integer, "
+            f"found {raw_port!r}."
+        ) from None
+    if not 1024 <= port <= 65535:
+        raise ConfigError(
+            f"{path}: roles.{slug}.runner.port {port} is outside 1024-65535. "
+            f"Privileged and ephemeral-range ports are refused."
+        )
+
+    startup_s: float = 300.0
+    raw_startup = raw.get("startup_s")
+    if raw_startup is not None:
+        try:
+            startup_s = float(raw_startup)
+        except (TypeError, ValueError):
+            startup_s = -1.0
+        if not math.isfinite(startup_s) or startup_s <= 0:
+            raise ConfigError(
+                f"{path}: roles.{slug}.runner.startup_s must be a positive "
+                f"number of seconds, found {raw_startup!r}."
+            )
+    return RunnerSpec(
+        binary=binary.strip(),
+        args=args,
+        env=env,
+        port=port,
+        startup_s=startup_s,
     )
 
 

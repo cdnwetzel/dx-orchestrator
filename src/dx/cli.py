@@ -7,10 +7,12 @@ from .cmd_learn import register_learn_subcommand
 from .cmd_merge import register_merge_subcommand
 from .cmd_roles import register_roles_subcommand
 from .cmd_run import register_run_subcommand
+from .cmd_runner import register_runner_subcommand
 from .cmd_tier import register_tier_subcommand
 from .cmd_verify import register_verify_subcommand
 from .config_loader import ConfigError
 from .ledger_utils import LedgerError
+from .runner_manager import RunnerError
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -29,6 +31,7 @@ def build_parser() -> argparse.ArgumentParser:
     register_tier_subcommand(subparsers)
     register_verify_subcommand(subparsers)
     register_learn_subcommand(subparsers)
+    register_runner_subcommand(subparsers)
     return parser
 
 
@@ -41,7 +44,7 @@ def main() -> None:
 
     try:
         args.func(args)
-    except (ConfigError, LedgerError) as exc:
+    except (ConfigError, LedgerError, RunnerError) as exc:
         # A malformed manifest or a corrupt ledger is an operator-input problem,
         # not a dx bug. Report it and stop; a traceback here would bury the one
         # line that says what to fix — and dx merge had been printing green
