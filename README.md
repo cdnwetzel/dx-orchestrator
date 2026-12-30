@@ -1,5 +1,7 @@
 # dx-orchestrator
 
+> **Status (2026-12-29):** active. Journey verification, A9/A10 checkpoints, terminal ledger rows merged; feat/runner-block awaits owner merge.
+
 [![CI](https://github.com/cdnwetzel/dx-orchestrator/actions/workflows/ci.yml/badge.svg)](https://github.com/cdnwetzel/dx-orchestrator/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
